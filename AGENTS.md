@@ -26,7 +26,7 @@ File-based persistent project memory for DeepSeek Harness (DSH). This repo is a 
 
 ## Commands
 
-Use Node 22 or newer and pnpm. The packaged desktop app ships its own Node and pnpm under its runtime directory if the shell has none. Edit `src/`, then rebuild; `lib/` is generated and committed so a `link:` profile loads it without a build step.
+Use Node 22 or newer and pnpm. `.mise.toml` pins Node 24 and pnpm 11 to match CI; with mise activated they are on `PATH` in this directory, otherwise prefix commands with `mise x --`. The packaged desktop app ships its own Node and pnpm under its runtime directory if the shell has none. Edit `src/`, then rebuild; `lib/` is generated and committed so a `link:` profile loads it without a build step.
 
 ```bash
 pnpm install
