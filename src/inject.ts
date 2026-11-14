@@ -32,7 +32,7 @@ export interface InjectionProject {
 export type ProjectFor = (agent: Agent, signal?: AbortSignal) => Promise<InjectionProject>;
 
 function isAutoMemoryMessage(message: Message | undefined): message is AutoMemoryMessage {
-  return message?.source.kind === AUTO_MEMORY_SOURCE_KIND;
+  return message?.source?.kind === AUTO_MEMORY_SOURCE_KIND;
 }
 
 /**
@@ -51,7 +51,11 @@ export function hasIndexEntries(content: string): boolean {
 }
 
 export function isSubagent(agent: Agent): boolean {
-  const header = agent.session.header;
+  // Hosts and older runtimes may hand over a session without a header;
+  // treat that as a top-level agent rather than throwing outside the
+  // listeners' try/catch.
+  const header = agent.session?.header as Agent["session"]["header"] | undefined;
+  if (header === undefined || header === null) return false;
   return header.origin === "subagent" || (header.delegationDepth ?? 0) > 0;
 }
 

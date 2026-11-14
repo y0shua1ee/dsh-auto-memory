@@ -65,7 +65,7 @@ function visibleRuleDigests(agent: Agent, decision: EnterDecision): Map<string, 
 }
 
 function isRulesMessage(message: Message | undefined): message is AutoRulesMessage {
-  return message?.source.kind === RULE_MESSAGE_KIND;
+  return message?.source?.kind === RULE_MESSAGE_KIND;
 }
 
 /** Read the `file_path` of a read/write/edit call from validated tool arguments. */
