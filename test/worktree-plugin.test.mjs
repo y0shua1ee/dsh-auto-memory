@@ -6,11 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectKey } from "../lib/paths.js";
 
-const APP_NODE_MODULES =
-  process.env.DSH_APP_NODE_MODULES ?? "/tmp/dsh-app/dsh/node_modules";
+// Mirrors test/loader.mjs: the packaged runtime when DSH_APP_NODE_MODULES is
+// set, otherwise the installed devDependency peers.
+const APP_NODE_MODULES = process.env.DSH_APP_NODE_MODULES || undefined;
 const LOCAL_FRAMEWORK = new URL("../node_modules/@deepseek-ai/dsh-llm", import.meta.url);
-const FRAMEWORK_AVAILABLE =
-  existsSync(join(APP_NODE_MODULES, "@deepseek-ai/dsh-llm")) || existsSync(LOCAL_FRAMEWORK);
+const FRAMEWORK_AVAILABLE = APP_NODE_MODULES
+  ? existsSync(join(APP_NODE_MODULES, "@deepseek-ai/dsh-llm"))
+  : existsSync(LOCAL_FRAMEWORK);
 
 function fakeInbox() {
   return {
