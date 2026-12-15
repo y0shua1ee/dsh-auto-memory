@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryError, MemoryStore } from "../lib/store.js";
@@ -344,4 +344,92 @@ test("task lists and title links are not treated as index lines", async () => {
   assert.match((await store.view("MEMORY.md")).content, /- \[task\]\(task\.md\) — Task\n/);
   assert.equal((await store.delete("task.md")).indexed, true);
   assert.match((await store.view("MEMORY.md")).content, /- \[ \] \[task\]\(task\.md\) — task\n/);
+});
+
+test("atomic writes use mode 0600 and leave no temporary files behind", async () => {
+  const { root, store } = await fixture();
+  await store.create("secret.md", "# Secret\n\nbody\n");
+  await store.strReplace("secret.md", "body", "updated");
+  if (process.platform !== "win32") {
+    assert.equal((await stat(join(root, "secret.md"))).mode & 0o777, 0o600);
+    assert.equal((await stat(join(root, "MEMORY.md"))).mode & 0o777, 0o600);
+  }
+  const entries = await readdir(root);
+  assert.deepEqual(
+    entries.filter((name) => name.endsWith(".tmp")),
+    []
+  );
+});
+
+test("symlink ancestors, symlink MEMORY.md, and NUL binary content are refused", async () => {
+  const { root, store } = await fixture();
+  const externalDir = await mkdtemp(join(tmpdir(), "dsh-auto-memory-outside-"));
+  await writeFile(join(externalDir, "leak.md"), "secret");
+  await symlink(externalDir, join(root, "linked"));
+
+  for (const op of [
+    () => store.view("linked/leak.md"),
+    () => store.create("linked/new.md", "x"),
+    () => store.strReplace("linked/leak.md", "secret", "x"),
+    () => store.insert("linked/leak.md", 0, "x"),
+    () => store.delete("linked/leak.md"),
+    () => store.rename("linked/leak.md", "escaped.md")
+  ]) {
+    await assert.rejects(op, (error) => error instanceof MemoryError && error.code === "MEMORY_SYMLINK");
+  }
+  assert.equal((await store.list("")).some((entry) => entry.path.includes("linked")), false);
+
+  await assert.rejects(
+    store.create("bin.md", "bad\0text"),
+    (error) => error instanceof MemoryError && error.code === "MEMORY_INVALID_ARGUMENT"
+  );
+  await writeFile(join(root, "preexisting-bin.md"), "has\0nul");
+  await assert.rejects(
+    store.view("preexisting-bin.md"),
+    (error) => error instanceof MemoryError && error.code === "MEMORY_NOT_A_FILE"
+  );
+
+  const symIndex = await fixture();
+  await symlink(join(externalDir, "leak.md"), join(symIndex.root, "MEMORY.md"));
+  await assert.rejects(
+    symIndex.store.index(),
+    (error) => error instanceof MemoryError && error.code === "MEMORY_SYMLINK"
+  );
+});
+
+test("insert clamps past EOF, MEMORY.md cannot be renamed, and CRLF survives delete and rename", async () => {
+  const { root, store } = await fixture();
+  await store.create("clamp.md", "a\nb\n");
+  const clamped = await store.insert("clamp.md", 999, "tail");
+  assert.equal(clamped.insertedAt, 3);
+  assert.equal(await readFile(join(root, "clamp.md"), "utf8"), "a\nb\n\ntail");
+
+  await assert.rejects(
+    store.rename("MEMORY.md", "other.md"),
+    (error) => error instanceof MemoryError && error.code === "MEMORY_INVALID_ARGUMENT"
+  );
+  await assert.rejects(
+    store.rename("clamp.md", "MEMORY.md"),
+    (error) => error instanceof MemoryError && error.code === "MEMORY_INVALID_ARGUMENT"
+  );
+
+  await store.create("drop.md", "# Drop\n");
+  const indexPath = join(root, "MEMORY.md");
+  await writeFile(indexPath, (await readFile(indexPath, "utf8")).replaceAll("\n", "\r\n"));
+
+  await store.rename("clamp.md", "clamped.md");
+  let content = await readFile(indexPath, "utf8");
+  assert.match(content, /- \[clamped\]\(clamped\.md\)/);
+  assert.equal(
+    content.split("\n").filter((line) => line.length > 0 && !line.endsWith("\r")).length,
+    0
+  );
+
+  await store.delete("drop.md");
+  content = await readFile(indexPath, "utf8");
+  assert.doesNotMatch(content, /drop\.md/);
+  assert.equal(
+    content.split("\n").filter((line) => line.length > 0 && !line.endsWith("\r")).length,
+    0
+  );
 });

@@ -24,6 +24,7 @@ export interface RuleRef {
  */
 export interface AutoMemorySource {
     readonly kind: "auto-memory";
+    readonly form?: never;
     readonly projectKey: string;
     readonly digest: string;
     readonly baseline: boolean;

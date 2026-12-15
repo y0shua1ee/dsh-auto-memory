@@ -118,6 +118,7 @@ test("rules: unconditional, path-scoped, dedupe, updates and subagent skip", { s
   assert.equal(first.messages.filter((message) => message.source.kind === "auto-memory").length, 1);
   const firstRules = first.messages.filter((message) => message.source.kind === "auto-rules");
   assert.equal(firstRules.length, 1);
+  assert.equal(firstRules[0].source.form, "instructions");
   assert.match(firstRules[0].content[0].text, /Always apply this user rule/);
   assert.match(firstRules[0].content[0].text, /Project unconditional rule/);
   assert.doesNotMatch(firstRules[0].content[0].text, /Use strict types/);
@@ -179,4 +180,60 @@ test("rules: unconditional, path-scoped, dedupe, updates and subagent skip", { s
     async () => ({ kind: "enter", messages: [user] })
   );
   assert.equal(skipped.messages.filter((message) => message.source.kind === "auto-rules").length, 0);
+
+  // write/edit trigger path-scoped rules; errored and non-file tools do not.
+  await writeFile(
+    join(project, ".claude", "rules", "docs.md"),
+    "---\npaths:\n  - \"docs/**/*.md\"\n---\n# Docs\n\nKeep docs crisp.\n"
+  );
+  const triggerAgent = fakeAgent(cwd);
+  const baseStep = await runPreStep(
+    { agent: triggerAgent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  for (const handler of toolResultHandlers) {
+    handler(
+      { name: "bash", arguments: { file_path: "docs/a.md" }, agent: triggerAgent, signal: new AbortController().signal },
+      { isError: false }
+    );
+    handler(
+      { name: "write", arguments: { file_path: "docs/a.md" }, agent: triggerAgent, signal: new AbortController().signal },
+      { isError: true }
+    );
+  }
+  const notTriggered = await runPreStep(
+    { agent: triggerAgent, messages: baseStep.messages, step: 2, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [...baseStep.messages, user] })
+  );
+  assert.equal(notTriggered.messages.filter((message) => message.source.kind === "auto-rules").length, 1);
+
+  for (const handler of toolResultHandlers) {
+    handler(
+      { name: "edit", arguments: { file_path: "docs/a.md" }, agent: triggerAgent, signal: new AbortController().signal },
+      { isError: false }
+    );
+  }
+  const triggered = await runPreStep(
+    { agent: triggerAgent, messages: notTriggered.messages, step: 3, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [...notTriggered.messages, user] })
+  );
+  const triggeredRules = triggered.messages.filter((message) => message.source.kind === "auto-rules");
+  assert.equal(triggeredRules.length, 2);
+  assert.match(triggeredRules[1].content[0].text, /Keep docs crisp/);
+
+  // Compaction drops rules from surface -> re-injected on next step.
+  const compacted = fakeAgent(cwd, {
+    session: {
+      header: { cwd, delegationDepth: 0 },
+      surface: { nodes: [] },
+      eventAt() {
+        return undefined;
+      }
+    }
+  });
+  const reinjected = await runPreStep(
+    { agent: compacted, messages: [], step: 4, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(reinjected.messages.filter((message) => message.source.kind === "auto-rules").length, 1);
 });

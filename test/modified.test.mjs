@@ -63,4 +63,29 @@ test("memory writes record modified, edits refresh it, and MEMORY.md is untouche
 
   const index = await readFile(join(root, "MEMORY.md"), "utf8");
   assert.doesNotMatch(index, /modified/);
+
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await store.insert("prefer-pnpm.md", 10, "extra line");
+  const third = await readFile(join(root, "prefer-pnpm.md"), "utf8");
+  const thirdStamp = parseMemory(third).modified;
+  assert.notEqual(thirdStamp, secondStamp);
+  assert.match(third, /extra line/);
+
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await store.rename("prefer-pnpm.md", "use-pnpm.md");
+  const renamed = await readFile(join(root, "use-pnpm.md"), "utf8");
+  assert.equal(parseMemory(renamed).modified, thirdStamp);
+});
+
+test("parseMemory reads both metadata.modified and top-level modified", () => {
+  assert.equal(
+    parseMemory("---\nname: a\nmodified: 2026-01-02T03:04:05.000Z\n---\nbody").modified,
+    "2026-01-02T03:04:05.000Z"
+  );
+  assert.equal(
+    parseMemory(
+      "---\nname: a\nmodified: 2020-01-01T00:00:00.000Z\nmetadata:\n  modified: 2026-01-02T03:04:05.000Z\n---\nbody"
+    ).modified,
+    "2026-01-02T03:04:05.000Z"
+  );
 });

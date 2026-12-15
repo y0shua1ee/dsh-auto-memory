@@ -58,7 +58,7 @@ test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAME
   const key = projectKey(projectRoot);
   const dir = join(memoryRoot, key);
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "testing.md"), "# Testing\n\nUse node --test.\n");
+  await writeFile(join(dir, "testing.md"), "# Testing\n\nTOPIC_BODY_ONLY_ON_DEMAND\n");
   await writeFile(
     join(dir, "MEMORY.md"),
     "# Project memory\n\n- [Testing](testing.md) — use node --test.\n"
@@ -134,9 +134,36 @@ test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAME
   );
   assert.equal(first.messages.length, 2);
   assert.equal(first.messages[0].source.kind, "auto-memory");
+  assert.equal("form" in first.messages[0].source, false);
   assert.match(first.messages[0].content[0].text, /use node --test/);
+  assert.doesNotMatch(first.messages[0].content[0].text, /TOPIC_BODY_ONLY_ON_DEMAND/);
   assert.match(first.messages[0].content[0].text, new RegExp(key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   const firstDigest = first.messages[0].source.digest;
+
+  // Surface dedupe + re-injection after compaction removes the snapshot from surface.
+  const compactedEvents = [{ type: "user/message", data: first.messages[0] }];
+  const surfaceAgent = fakeAgent(cwd, {
+    session: {
+      header: { cwd, delegationDepth: 0 },
+      surface: { nodes: [0] },
+      eventAt(seq) {
+        return compactedEvents[seq];
+      }
+    }
+  });
+  const onSurface = await handler(
+    { agent: surfaceAgent, messages: [], step: 2, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(onSurface.messages.filter((message) => message.source.kind === "auto-memory").length, 0);
+
+  surfaceAgent.session.surface.nodes = [];
+  const afterCompaction = await handler(
+    { agent: surfaceAgent, messages: [], step: 3, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(afterCompaction.messages.filter((message) => message.source.kind === "auto-memory").length, 1);
+  assert.equal(afterCompaction.messages[0].source.digest, firstDigest);
 
   const claimed = first.messages;
   const second = await handler(
@@ -233,4 +260,32 @@ test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAME
   );
   assert.equal(skipped.messages.length, 1);
   assert.equal(skipped.messages[0].source.kind, "user");
+
+  // Subagents still have access to the memory tool even when injection is disabled.
+  const subagentRead = await tools[0].execute(
+    { command: "view", path: "/memories/testing.md" },
+    { agent: subagent, signal: new AbortController().signal }
+  );
+  assert.match(subagentRead.output, /TOPIC_BODY_ONLY_ON_DEMAND/);
+
+  // Enabling injectInSubagents restores injection for subagents.
+  await writeFile(
+    join(dir, "MEMORY.md"),
+    "# Project memory\n\n- [Testing](testing.md) — subagent-visible.\n"
+  );
+  const subHandlers = new Map();
+  const subCtx = {
+    ...ctx,
+    on(event, listener) {
+      const chain = subHandlers.get(event) ?? [];
+      chain.push(listener);
+      subHandlers.set(event, chain);
+    }
+  };
+  plugin.apply(subCtx, { root: memoryRoot, rules: false, guidance: false, injectInSubagents: true });
+  const subInjected = await subHandlers.get("agent/pre-step")[0](
+    { agent: subagent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(subInjected.messages.filter((message) => message.source.kind === "auto-memory").length, 1);
 });

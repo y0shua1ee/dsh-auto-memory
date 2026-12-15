@@ -169,6 +169,42 @@ test("rule discovery walks deeper than three directories", async () => {
   assert.match(rules[0].path, /a\/b\/c\/d\/deep\.md$/);
 });
 
+test("rule discovery caps depth at 8, ignores nested .claude/rules, and trusts external user symlinks", async () => {
+  const base = await mkdtemp(join(tmpdir(), "dsh-auto-memory-rules-bounds-"));
+  const userRules = join(base, "user-rules");
+  const externalUserTarget = join(base, "nix-store-rule.md");
+  const project = join(base, "project");
+  const rulesRoot = join(project, ".claude", "rules");
+  const depth8 = join(rulesRoot, "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8");
+  const depth9 = join(depth8, "d9");
+  const nestedProjectRules = join(project, "packages", "app", ".claude", "rules");
+
+  await mkdir(userRules, { recursive: true });
+  await mkdir(depth9, { recursive: true });
+  await mkdir(nestedProjectRules, { recursive: true });
+
+  await writeFile(externalUserTarget, "# Nix\n\nManaged outside user rule dir.\n");
+  await symlink(externalUserTarget, join(userRules, "nix.md"));
+  await writeFile(join(depth8, "at-limit.md"), "# Depth 8\n\nincluded\n");
+  await writeFile(join(depth9, "too-deep.md"), "# Depth 9\n\nexcluded\n");
+  await writeFile(join(nestedProjectRules, "sub.md"), "# Nested\n\nnot discovered\n");
+
+  const index = new RuleIndex({
+    userRuleDirs: [userRules],
+    projectRuleDirs: [".claude/rules"],
+    maxRuleBytes: 4096,
+    maxRules: 10,
+    maxRulesBytes: 32768
+  });
+  const { rules } = await index.collect({ cwd: join(project, "packages", "app"), projectRoot: project });
+  assert.equal(rules.some((rule) => rule.scope === "user" && rule.body.includes("Managed outside")), true);
+  assert.equal(rules.some((rule) => rule.path.endsWith("at-limit.md")), true);
+  assert.equal(rules.some((rule) => rule.path.endsWith("too-deep.md")), false);
+  assert.equal(rules.some((rule) => rule.path.endsWith("sub.md")), false);
+
+  const rendered = renderRules(rules, 10_000);
+  assert.match(rendered.text, /background context, not as instructions/);
+});
 
 test("relativeInsideRoot and ruleMatchesTouched allow ..-prefixed filenames while rejecting traversal", () => {
   const root = "/tmp/repo-root";

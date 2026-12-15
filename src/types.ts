@@ -36,6 +36,7 @@ export interface RuleRef {
  */
 export interface AutoMemorySource {
   readonly kind: "auto-memory";
+  readonly form?: never;
   readonly projectKey: string;
   readonly digest: string;
   readonly baseline: boolean;
@@ -56,6 +57,15 @@ declare module "@deepseek-ai/dsh-llm/message" {
   }
 }
 
+// Compile-time guard: fail the build if the MessageSourceMap augmentation is
+// dropped or becomes incompatible with UserMessage["source"].
+type SourceAugmented = AutoMemorySource extends UserMessage["source"]
+  ? AutoRulesSource extends UserMessage["source"]
+    ? true
+    : false
+  : false;
+const messageSourceAugmented: SourceAugmented = true;
+void messageSourceAugmented;
 
 /** An injected memory snapshot, narrowed by its source kind. */
 export type AutoMemoryMessage = Message & { readonly source: AutoMemorySource };
