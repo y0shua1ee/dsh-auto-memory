@@ -30,12 +30,16 @@
     "agent"
   ],
   "peerDependencies": {
+    "@deepseek-ai/dsh-agent": "^0.2.1-rc.3 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-home-paths": "^0.2.1-rc.3 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": "^0.2.1-rc.3 || ^0.2.2-rc.1",
     "@deepseek-ai/dsh-tools": "^0.2.1-rc.3 || ^0.2.2-rc.1",
     "@deepseek-ai/schemastery": "^3.18.5"
   },
   "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-agent": {
+      "optional": true
+    },
     "@deepseek-ai/dsh-home-paths": {
       "optional": true
     },
@@ -79,6 +83,7 @@
     "access": "public"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-agent": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-home-paths": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-llm": "^0.2.2-rc.1",
     "@deepseek-ai/dsh-tools": "^0.2.2-rc.1",

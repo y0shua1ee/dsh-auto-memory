@@ -22,7 +22,41 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
       - run: pnpm test
       - name: Ensure committed lib matches src
         run: git diff --exit-code -- lib
+
+  # The build type-checks against the locked devDependency peers only, so also
+  # run the suite at both ends of the declared peer ranges. The emitted lib/
+  # inlines upstream types and may differ here, so this job does not diff it.
+  peers:
+    name: peers (${{ matrix.peers }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        peers: [lowest, newest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install the lowest supported peers
+        if: matrix.peers == 'lowest'
+        run: >-
+          pnpm add -D
+          @deepseek-ai/dsh-agent@0.2.1-rc.3
+          @deepseek-ai/dsh-home-paths@0.2.1-rc.3
+          @deepseek-ai/dsh-llm@0.2.1-rc.3
+          @deepseek-ai/dsh-tools@0.2.1-rc.3
+          @deepseek-ai/schemastery@3.18.5
+      - name: Install the newest peers pnpm resolves within range
+        if: matrix.peers == 'newest'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm update "@deepseek-ai/*"
+      - run: pnpm test

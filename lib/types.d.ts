@@ -1,6 +1,7 @@
+import type { PreStepDecision } from "@deepseek-ai/dsh-agent";
 import type { Message, UserMessage } from "@deepseek-ai/dsh-llm";
 import type { ToolDefinition, ToolExecution, ToolExecutionResult, ToolRunContext } from "@deepseek-ai/dsh-tools";
-export type { Message, UserMessage };
+export type { Message, PreStepDecision, UserMessage };
 /** The calling agent, derived from the tool execution surface DSH hands a tool. */
 export type Agent = NonNullable<ToolRunContext["agent"]>;
 /** The live session the plugin reads pending input and injected history from. */
@@ -49,18 +50,19 @@ export type AutoRulesMessage = Message & {
     readonly source: AutoRulesSource;
 };
 /** Whether the loop enters the proposed step with the replacement messages. */
-export interface EnterDecision {
+export type EnterDecision = Extract<PreStepDecision, {
     kind: "enter";
-    messages: UserMessage[];
-    /** Start a distinct model-message series before this step's admitted messages. */
-    startsRequestSeries?: true;
-}
+}>;
 /** Whether the loop rejects the proposed step. */
-export interface RejectDecision {
+export type RejectDecision = Extract<PreStepDecision, {
     kind: "reject";
-}
-export type PreStepDecision = EnterDecision | RejectDecision;
+}>;
 export type PreStepNext = () => Promise<PreStepDecision>;
+/**
+ * The subset of the `agent/pre-step` payload this plugin reads. DSH declares
+ * the payload only inline in its Cordis event map (it also carries `turn` and
+ * `modelSelection`), so a handler typed against this subset stays assignable.
+ */
 export interface PreStepPayload {
     agent: Agent;
     messages: UserMessage[];

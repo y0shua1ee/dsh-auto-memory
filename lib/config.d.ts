@@ -1,52 +1,36 @@
-import z from "@deepseek-ai/schemastery";
-/**
- * Plugin configuration.
- *
- * `root` is resolved against `$DSH_HOME` unless it is absolute or starts with
- * `~`. All size limits are bytes; line limits are used only when rendering the
- * injected index, never when writing files.
- */
-export declare const Config: z<Schemastery.ObjectS<NoInfer<{
-    root: z<string, string, "defined">;
-    maxIndexBytes: z<number, number, "defined">;
-    maxIndexLines: z<number, number, "defined">;
-    maxFileBytes: z<number, number, "defined">;
-    maxFiles: z<number, number, "defined">;
-    projectRootMarkers: z<string[], string[], "defined">;
-    inject: z<boolean, boolean, "defined">;
-    injectInSubagents: z<boolean, boolean, "defined">;
-    guidance: z<boolean, boolean, "defined">;
-    rules: z<boolean, boolean, "defined">;
-    userRuleDirs: z<string[], string[], "defined">;
-    projectRuleDirs: z<string[], string[], "defined">;
-    maxRuleBytes: z<number, number, "defined">;
-    maxRulesBytes: z<number, number, "defined">;
-    maxRules: z<number, number, "defined">;
-}>>, Schemastery.ObjectT<NoInfer<{
-    root: z<string, string, "defined">;
-    maxIndexBytes: z<number, number, "defined">;
-    maxIndexLines: z<number, number, "defined">;
-    maxFileBytes: z<number, number, "defined">;
-    maxFiles: z<number, number, "defined">;
-    projectRootMarkers: z<string[], string[], "defined">;
-    inject: z<boolean, boolean, "defined">;
-    injectInSubagents: z<boolean, boolean, "defined">;
-    guidance: z<boolean, boolean, "defined">;
-    rules: z<boolean, boolean, "defined">;
-    userRuleDirs: z<string[], string[], "defined">;
-    projectRuleDirs: z<string[], string[], "defined">;
-    maxRuleBytes: z<number, number, "defined">;
-    maxRulesBytes: z<number, number, "defined">;
-    maxRules: z<number, number, "defined">;
-}>>, "plain">;
 /** Every plugin option after schema defaults are applied. */
-export type ConfigShape = Schemastery.TypeT<typeof Config>;
+export interface ConfigShape {
+    root: string;
+    maxIndexBytes: number;
+    maxIndexLines: number;
+    maxFileBytes: number;
+    maxFiles: number;
+    projectRootMarkers: string[];
+    inject: boolean;
+    injectInSubagents: boolean;
+    guidance: boolean;
+    rules: boolean;
+    userRuleDirs: string[];
+    projectRuleDirs: string[];
+    maxRuleBytes: number;
+    maxRulesBytes: number;
+    maxRules: number;
+}
+/**
+ * The callable part of the Schemastery schema. Declaring `Config` through this
+ * local type keeps the published declarations free of schemastery types; DSH
+ * still receives the real schema object at runtime.
+ */
+export interface ConfigSchema {
+    (config?: Partial<ConfigShape> | null): ConfigShape;
+}
+export declare const Config: ConfigSchema;
 /** Validated configuration with the resolved absolute memory root. */
 export interface ResolvedConfig extends ConfigShape {
     memoryRoot: string;
 }
-/** Values used when `apply` is called directly with an incomplete config. */
-export declare const DEFAULT_CONFIG: ConfigShape;
+/** Schema defaults, used when `apply` is called directly with an incomplete config. */
+export declare const DEFAULT_CONFIG: Readonly<ConfigShape>;
 /**
  * Resolve the configured memory root.
  *

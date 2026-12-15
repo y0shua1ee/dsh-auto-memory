@@ -2,6 +2,25 @@ import { isAbsolute, join, parse, resolve } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { expandHomePath, resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 
+/** Every plugin option after schema defaults are applied. */
+export interface ConfigShape {
+  root: string;
+  maxIndexBytes: number;
+  maxIndexLines: number;
+  maxFileBytes: number;
+  maxFiles: number;
+  projectRootMarkers: string[];
+  inject: boolean;
+  injectInSubagents: boolean;
+  guidance: boolean;
+  rules: boolean;
+  userRuleDirs: string[];
+  projectRuleDirs: string[];
+  maxRuleBytes: number;
+  maxRulesBytes: number;
+  maxRules: number;
+}
+
 /**
  * Plugin configuration.
  *
@@ -9,7 +28,7 @@ import { expandHomePath, resolveDshHome } from "@deepseek-ai/dsh-home-paths";
  * `~`. All size limits are bytes; line limits are used only when rendering the
  * injected index, never when writing files.
  */
-export const Config = z.object({
+const fields = {
   root: z.string().default("auto-memory"),
   maxIndexBytes: z.number().step(1).min(1024).default(25600),
   maxIndexLines: z.number().step(1).min(1).default(200),
@@ -25,34 +44,43 @@ export const Config = z.object({
   maxRuleBytes: z.number().step(1).min(1024).default(65536),
   maxRulesBytes: z.number().step(1).min(1024).default(131072),
   maxRules: z.number().step(1).min(1).default(100)
-});
+};
+const schema = z.object(fields);
 
-/** Every plugin option after schema defaults are applied. */
-export type ConfigShape = Schemastery.TypeT<typeof Config>;
+// Compile-time guard: the schema declares exactly the `ConfigShape` keys and
+// its output is mutually assignable with `ConfigShape`, so the hand-written
+// interface cannot drift from the schema. Keys come from the field dictionary
+// because Schemastery's object type carries a string index signature.
+type SchemaShape = Schemastery.TypeT<typeof schema>;
+type SameKeys<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type SameShape = SameKeys<keyof typeof fields, keyof ConfigShape> extends true
+  ? [SchemaShape] extends [ConfigShape]
+    ? [ConfigShape] extends [SchemaShape]
+      ? true
+      : false
+    : false
+  : false;
+const schemaMatchesShape: SameShape = true;
+void schemaMatchesShape;
+
+/**
+ * The callable part of the Schemastery schema. Declaring `Config` through this
+ * local type keeps the published declarations free of schemastery types; DSH
+ * still receives the real schema object at runtime.
+ */
+export interface ConfigSchema {
+  (config?: Partial<ConfigShape> | null): ConfigShape;
+}
+
+export const Config: ConfigSchema = schema;
 
 /** Validated configuration with the resolved absolute memory root. */
 export interface ResolvedConfig extends ConfigShape {
   memoryRoot: string;
 }
 
-/** Values used when `apply` is called directly with an incomplete config. */
-export const DEFAULT_CONFIG: ConfigShape = {
-  root: "auto-memory",
-  maxIndexBytes: 25_600,
-  maxIndexLines: 200,
-  maxFileBytes: 65_536,
-  maxFiles: 200,
-  projectRootMarkers: [".git"],
-  inject: true,
-  injectInSubagents: false,
-  guidance: true,
-  rules: true,
-  userRuleDirs: ["~/.dsh/rules", "~/.claude/rules"],
-  projectRuleDirs: [".dsh/rules", ".claude/rules"],
-  maxRuleBytes: 65_536,
-  maxRulesBytes: 131_072,
-  maxRules: 100
-};
+/** Schema defaults, used when `apply` is called directly with an incomplete config. */
+export const DEFAULT_CONFIG: Readonly<ConfigShape> = Object.freeze(schema({}));
 
 function positiveInteger(value: unknown, name: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
