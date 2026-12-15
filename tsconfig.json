@@ -6,6 +6,7 @@
     "moduleResolution": "NodeNext",
     "rootDir": "src",
     "outDir": "lib",
+    "newLine": "lf",
     "declaration": true,
     "declarationMap": false,
     "sourceMap": false,

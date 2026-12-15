@@ -1,11 +1,22 @@
 /**
- * Parse the rule-file frontmatter used by Claude Code's `.claude/rules/`
- * format. Only `paths` is meaningful here; every other field is ignored.
+ * Parse frontmatter for DSH rule files under `.dsh/rules/` and `~/.dsh/rules/`.
  *
- * A file whose frontmatter cannot be read as a `paths` list is loaded
- * unconditionally, matching Claude Code's behavior for malformed YAML.
+ * Only `paths` is meaningful here; every other frontmatter field is ignored.
+ *
+ * Semantics of `ParsedRule.paths`:
+ * - `paths: undefined` — omitted, null, or malformed YAML frontmatter; the rule
+ *   loads unconditionally.
+ * - `paths: []` — explicit empty array (`paths: []`); the rule is conditional
+ *   and matches no files.
+ * - `paths: [...]` — conditional rule matching files that satisfy any glob.
  */
 export interface ParsedRule {
+    /**
+     * Optional glob patterns scoping the rule.
+     * - `undefined`: unconditional rule (no `paths` field, or malformed YAML fallback).
+     * - `[]`: explicit empty `paths: []` (conditional rule matching nothing).
+     * - non-empty array: conditional rule matching any listed pattern.
+     */
     paths?: string[];
     body: string;
 }

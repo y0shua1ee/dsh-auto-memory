@@ -25,12 +25,22 @@ export interface ConfigSchema {
     (config?: Partial<ConfigShape> | null): ConfigShape;
 }
 export declare const Config: ConfigSchema;
-/** Validated configuration with the resolved absolute memory root. */
+/** Validated configuration with resolved absolute DSH paths. */
 export interface ResolvedConfig extends ConfigShape {
     memoryRoot: string;
+    resolvedUserRuleDirs: string[];
 }
 /** Schema defaults, used when `apply` is called directly with an incomplete config. */
 export declare const DEFAULT_CONFIG: Readonly<ConfigShape>;
+/**
+ * Resolve one user rule directory entry.
+ *
+ * @param configured - absolute path, `~`-prefixed path, or a path relative to
+ *   the DeepSeek Harness home (`$DSH_HOME`).
+ * @returns normalized absolute directory (blocked network paths are preserved
+ *   unchanged so `RuleIndex` can report and skip them safely).
+ */
+export declare function resolveUserRuleDir(configured: string): string;
 /**
  * Resolve the configured memory root.
  *
@@ -45,4 +55,4 @@ export declare function resolveMemoryRoot(configured: string): string;
  * a bad programmatic mount fails loudly instead of creating a half-working
  * memory store.
  */
-export declare function resolveConfig(config?: Partial<ConfigShape>): ResolvedConfig;
+export declare function resolveConfig(config?: Partial<ConfigShape> | null): ResolvedConfig;

@@ -7,10 +7,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: [22, 24]
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +25,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - name: Ensure committed lib matches src
+        shell: bash
         run: git diff --exit-code -- lib
 
   # The build type-checks against the locked devDependency peers only, so also

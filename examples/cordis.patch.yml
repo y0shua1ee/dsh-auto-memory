@@ -1,5 +1,9 @@
 # Optional config override for the installed dsh-auto-memory bundle.
 # The bundle's own patch mounts the row; a profile patch only overrides it.
+# Relative `root` and `userRuleDirs` entries resolve against `$DSH_HOME`
+# (default `~/.dsh` on macOS/Linux or `%USERPROFILE%\.dsh` on Windows);
+# `~/` and absolute paths are also supported. `projectRuleDirs` entries
+# resolve relative to the project root.
 - id: dsh-auto-memory
   config:
     root: "auto-memory"
@@ -12,8 +16,8 @@
     injectInSubagents: false
     guidance: true
     rules: true
-    userRuleDirs: ["~/.dsh/rules", "~/.claude/rules"]
-    projectRuleDirs: [".dsh/rules", ".claude/rules"]
+    userRuleDirs: ["rules"]
+    projectRuleDirs: [".dsh/rules"]
     maxRuleBytes: 65536
     maxRulesBytes: 131072
     maxRules: 100

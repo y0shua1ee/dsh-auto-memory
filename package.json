@@ -1,7 +1,7 @@
 {
   "name": "@y0shua1ee/dsh-auto-memory",
   "version": "0.4.2",
-  "description": "Persistent project memory and Claude Code-compatible rules for DeepSeek Harness.",
+  "description": "Persistent project memory and path-scoped rules for DeepSeek Harness.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -26,7 +26,6 @@
     "memory",
     "auto-memory",
     "rules",
-    "claude-code",
     "agent"
   ],
   "peerDependencies": {
@@ -56,9 +55,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs",
+    "test": "tsc -p tsconfig.json && node --test \"test/*.test.mjs\"",
     "test:pure": "tsc -p tsconfig.json && node --test test/store.test.mjs test/memory-frontmatter.test.mjs test/render-paths.test.mjs test/rules.test.mjs test/index-budget.test.mjs test/modified.test.mjs",
-    "test:integration": "tsc -p tsconfig.json && node --import ./test/register.mjs --test test/*.test.mjs",
+    "test:integration": "tsc -p tsconfig.json && node --import ./test/register.mjs --test \"test/*.test.mjs\"",
     "extract-runtime": "node scripts/extract-runtime.mjs",
     "prepack": "tsc -p tsconfig.json"
   },

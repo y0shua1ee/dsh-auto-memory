@@ -1,5 +1,5 @@
 /**
- * Parse the frontmatter of one memory file, in the shape Claude Code uses:
+ * Parse the frontmatter of one DSH auto-memory file:
  *
  * ```markdown
  * ---
@@ -7,17 +7,18 @@
  * description: The user wants pnpm, never npm, in this repo
  * metadata:
  *   type: feedback
+ *   modified: 2026-01-02T03:04:05.000Z
  * ---
  * ```
  *
- * Only flat `key: value` scalars and the one-level `metadata:` block are read;
- * a top-level `type` (and `modified`) is accepted as a fallback. Anything
+ * Only flat top-level `key: value` scalars and direct children of the
+ * `metadata:` block (`metadata.type`, `metadata.modified`) are read. Anything
  * unparsable yields no fields, so a malformed file still loads as plain text.
  */
 
-const DELIMITER = "---";
+const DELIMITER_LINE = /^---[ \t]*$/u;
 
-/** Memory types, mirroring Claude Code's memory taxonomy. */
+/** Memory taxonomy supported by DSH auto-memory. */
 export const MEMORY_TYPES = ["user", "feedback", "project", "reference"] as const;
 
 export type MemoryType = (typeof MEMORY_TYPES)[number];
@@ -41,16 +42,104 @@ export interface MemoryIssue {
   message: string;
 }
 
+function stripUnquotedComment(text: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index];
+    if (quote === '"') {
+      if (ch === "\\") {
+        index += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") {
+        if (text[index + 1] === "'") {
+          index += 1;
+          continue;
+        }
+        quote = null;
+      }
+    } else {
+      const atBoundary = index === 0 || text[index - 1] === " " || text[index - 1] === "\t";
+      if ((ch === '"' || ch === "'") && atBoundary) {
+        quote = ch;
+      } else if (ch === "#" && atBoundary) {
+        return text.slice(0, index).trim();
+      }
+    }
+  }
+  return text.trim();
+}
+
+function parseDoubleQuotedScalar(trimmed: string): string | undefined {
+  let out = "";
+  for (let index = 1; index < trimmed.length; index += 1) {
+    const ch = trimmed[index];
+    if (ch === "\\") {
+      if (index + 1 >= trimmed.length) return undefined;
+      const next = trimmed[index + 1];
+      if (next === '"') out += '"';
+      else if (next === "\\") out += "\\";
+      else if (next === "n") out += "\n";
+      else if (next === "r") out += "\r";
+      else if (next === "t") out += "\t";
+      else if (next === "/") out += "/";
+      else out += next;
+      index += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const rest = trimmed.slice(index + 1).trim();
+      if (rest.length === 0 || rest.startsWith("#")) {
+        return out.trim();
+      }
+      return undefined;
+    }
+    out += ch;
+  }
+  return undefined;
+}
+
+function parseSingleQuotedScalar(trimmed: string): string | undefined {
+  let out = "";
+  for (let index = 1; index < trimmed.length; index += 1) {
+    const ch = trimmed[index];
+    if (ch === "'") {
+      if (trimmed[index + 1] === "'") {
+        out += "'";
+        index += 1;
+        continue;
+      }
+      const rest = trimmed.slice(index + 1).trim();
+      if (rest.length === 0 || rest.startsWith("#")) {
+        return out.trim();
+      }
+      return undefined;
+    }
+    out += ch;
+  }
+  return undefined;
+}
+
 function scalar(value: string): string {
   const trimmed = value.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) {
-    return trimmed.slice(1, -1).trim();
+  if (trimmed.length === 0) return "";
+  if (trimmed.startsWith('"')) {
+    const parsed = parseDoubleQuotedScalar(trimmed);
+    if (parsed !== undefined) return parsed;
+  } else if (trimmed.startsWith("'")) {
+    const parsed = parseSingleQuotedScalar(trimmed);
+    if (parsed !== undefined) return parsed;
   }
-  return trimmed;
+  return stripUnquotedComment(trimmed);
+}
+
+function findFrontmatterEnd(lines: string[]): number {
+  for (let index = 1; index < lines.length; index += 1) {
+    if (DELIMITER_LINE.test(lines[index])) return index;
+  }
+  return -1;
 }
 
 /**
@@ -59,22 +148,43 @@ function scalar(value: string): string {
 export function parseMemory(content: string): ParsedMemory {
   const source = content.startsWith("\uFEFF") ? content.slice(1) : content;
   const lines = source.split(/\r?\n/u);
-  if (lines[0]?.trim() !== DELIMITER) return { frontmatter: false, body: source };
-  const end = lines.findIndex((line, index) => index > 0 && line.trim() === DELIMITER);
+  if (lines.length === 0 || !DELIMITER_LINE.test(lines[0])) {
+    return { frontmatter: false, body: source };
+  }
+  const end = findFrontmatterEnd(lines);
   if (end === -1) return { frontmatter: false, body: source };
 
   const top: Record<string, string> = {};
   const metadata: Record<string, string> = {};
   let inMetadata = false;
+  let metadataIndent: string | undefined;
+
   for (const line of lines.slice(1, end)) {
-    if (line.trim().length === 0 || line.trim().startsWith("#")) continue;
-    const match = /^(\s*)([A-Za-z_][\w-]*)\s*:(.*)$/u.exec(line);
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+
+    if (!/^[ \t]/u.test(line)) {
+      inMetadata = false;
+      metadataIndent = undefined;
+      const match = /^([A-Za-z_][\w-]*)[ \t]*:(.*)$/u.exec(line);
+      if (match === null) continue;
+      const [, key, rest] = match;
+      if (key === "metadata" && stripUnquotedComment(rest).trim().length === 0) {
+        inMetadata = true;
+      } else {
+        top[key] = scalar(rest);
+      }
+      continue;
+    }
+
+    if (!inMetadata) continue;
+    const match = /^([ \t]+)([A-Za-z_][\w-]*)[ \t]*:(.*)$/u.exec(line);
     if (match === null) continue;
     const [, indent, key, rest] = match;
-    if (indent.length === 0) {
-      inMetadata = key === "metadata" && rest.trim().length === 0;
-      if (!inMetadata) top[key] = scalar(rest);
-    } else if (inMetadata) {
+    if (metadataIndent === undefined) {
+      metadataIndent = indent;
+    }
+    if (indent === metadataIndent) {
       metadata[key] = scalar(rest);
     }
   }
@@ -85,8 +195,8 @@ export function parseMemory(content: string): ParsedMemory {
   };
   const name = top.name;
   const description = top.description;
-  const type = metadata.type ?? top.type;
-  const modified = metadata.modified ?? top.modified;
+  const type = metadata.type;
+  const modified = metadata.modified;
   if (name !== undefined && name.length > 0) result.name = name;
   if (description !== undefined && description.length > 0) result.description = description;
   if (type !== undefined && type.length > 0) result.type = type;
@@ -158,75 +268,77 @@ export function memoryFrontmatterProblems(
 }
 
 /**
- * Record the write time in a `modified` frontmatter field.
+ * Record the write time in the `metadata.modified` frontmatter field.
  *
- * Claude Code records an ISO 8601 timestamp when it writes a memory file that
- * begins with YAML frontmatter. A file without frontmatter is left untouched;
- * an existing top-level or `metadata.modified` value is replaced in place, and
- * a `metadata.modified` value is added only when a `metadata:` block exists.
- * Line endings and every other line are preserved.
+ * A file without frontmatter is left untouched. An existing `metadata.modified`
+ * entry is updated in place (preserving indentation); if `metadata:` exists
+ * without `modified`, `modified` is inserted using the block's child indent;
+ * if frontmatter has no `metadata:` block, a new `metadata:` block with
+ * `modified` is appended. Line endings, BOM, and every other line are preserved.
  */
 export function touchModified(content: string, now: Date = new Date()): string {
   const bom = content.startsWith("\uFEFF") ? "\uFEFF" : "";
   const source = bom.length > 0 ? content.slice(1) : content;
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
   const lines = source.split(/\r?\n/u);
-  if (lines[0]?.trim() !== DELIMITER) return content;
-  let end = -1;
-  for (let index = 1; index < lines.length; index += 1) {
-    if (lines[index].trim() === DELIMITER) {
-      end = index;
-      break;
-    }
-  }
+  if (lines.length === 0 || !DELIMITER_LINE.test(lines[0])) return content;
+  const end = findFrontmatterEnd(lines);
   if (end === -1) return content;
 
   const timestamp = now.toISOString();
   const frontmatter = lines.slice(1, end);
-  let topModified = -1;
+
   let metadataStart = -1;
-  let metadataEnd = -1;
+  let emptyFlowMetadata = false;
   for (let index = 0; index < frontmatter.length; index += 1) {
     const line = frontmatter[index];
-    if (topModified === -1 && /^modified\s*:/u.test(line)) topModified = index;
-    if (metadataStart === -1 && /^metadata\s*:\s*$/u.test(line)) metadataStart = index;
-  }
-  if (metadataStart !== -1) {
-    metadataEnd = metadataStart + 1;
-    while (metadataEnd < frontmatter.length) {
-      const line = frontmatter[metadataEnd];
-      if (line.trim().length === 0) break;
-      if (!/^\s+/u.test(line)) break;
-      metadataEnd += 1;
+    if (/^[ \t]/u.test(line)) continue;
+    const match = /^metadata[ \t]*:(.*)$/u.exec(line);
+    if (match === null) continue;
+    const value = stripUnquotedComment(match[1]).trim();
+    if (value.length === 0 || value === "{}") {
+      metadataStart = index;
+      emptyFlowMetadata = value === "{}";
+      break;
     }
   }
 
-  let nestedModified = -1;
   if (metadataStart !== -1) {
-    for (let index = metadataStart + 1; index < metadataEnd; index += 1) {
-      if (/^\s+modified\s*:/u.test(frontmatter[index])) {
+    if (emptyFlowMetadata) {
+      frontmatter[metadataStart] = frontmatter[metadataStart].replace(/[ \t]*\{\s*\}/u, "").trimEnd();
+    }
+    let childIndent: string | undefined;
+    let nestedModified = -1;
+    for (let index = metadataStart + 1; index < frontmatter.length; index += 1) {
+      const line = frontmatter[index];
+      const trimmed = line.trim();
+      if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+      if (!/^[ \t]/u.test(line)) break;
+      const match = /^([ \t]+)([A-Za-z_][\w-]*)[ \t]*:(.*)$/u.exec(line);
+      if (match === null) continue;
+      const [, indent, key] = match;
+      if (childIndent === undefined) {
+        childIndent = indent;
+      }
+      if (indent === childIndent && key === "modified" && nestedModified === -1) {
         nestedModified = index;
-        break;
       }
     }
-  }
 
-  const replaceValue = (line: string): string => {
-    const prefix = /^(\s*modified\s*:).*$/u.exec(line);
-    return prefix === null ? line : `${prefix[1]} ${timestamp}`;
-  };
-
-  if (topModified !== -1) {
-    frontmatter[topModified] = replaceValue(frontmatter[topModified]);
-  }
-  if (nestedModified !== -1) {
-    frontmatter[nestedModified] = replaceValue(frontmatter[nestedModified]);
-  }
-  if (nestedModified === -1 && metadataStart !== -1) {
-    frontmatter.splice(metadataStart + 1, 0, `  modified: ${timestamp}`);
-  }
-  if (topModified === -1 && metadataStart === -1) {
-    frontmatter.push(`modified: ${timestamp}`);
+    if (nestedModified !== -1) {
+      const prefix = /^([ \t]*modified[ \t]*:).*$/u.exec(frontmatter[nestedModified]);
+      frontmatter[nestedModified] =
+        prefix === null ? frontmatter[nestedModified] : `${prefix[1]} ${timestamp}`;
+    } else {
+      const indent = childIndent ?? "  ";
+      frontmatter.splice(metadataStart + 1, 0, `${indent}modified: ${timestamp}`);
+    }
+  } else {
+    const detectedIndent = frontmatter
+      .map((line) => (/^[ \t]+(?:\S)/u.test(line) && !line.trimStart().startsWith("#") ? /^([ \t]+)/u.exec(line)?.[1] : undefined))
+      .find((indent) => indent !== undefined);
+    const indent = detectedIndent ?? "  ";
+    frontmatter.push("metadata:", `${indent}modified: ${timestamp}`);
   }
 
   const next = [lines[0], ...frontmatter, ...lines.slice(end)].join(eol);

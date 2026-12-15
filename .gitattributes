@@ -1,0 +1,14 @@
+# Enforce LF line endings across platforms so Windows checkouts and builds
+# never introduce CRLF drift in source, docs, config, or committed lib/.
+* text=auto eol=lf
+
+*.ts text eol=lf
+*.d.ts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.svg text eol=lf

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectKey } from "../lib/paths.js";
@@ -44,24 +44,38 @@ function fakeAgent(cwd, overrides = {}) {
   };
 }
 
-test("rules: unconditional, path-scoped, dedupe, updates and subagent skip", { skip: !FRAMEWORK_AVAILABLE }, async () => {
+test("rules: DSH-only defaults, unconditional, path-scoped, post-tool step, compaction reset, and post-filter budget", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
   const plugin = await import("../lib/index.js");
   const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
 
-  const base = await mkdtemp(join(tmpdir(), "dsh-auto-memory-rules-plugin-"));
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-rules-plugin-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const dshHome = join(base, "dsh-home");
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = dshHome;
+  t.after(() => {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+  });
+
   const project = join(base, "repo");
   const cwd = project;
   await mkdir(join(project, ".git"), { recursive: true });
   await mkdir(join(project, "src"), { recursive: true });
+  await mkdir(join(project, ".dsh", "rules"), { recursive: true });
+  // Legacy .claude/rules directory must be ignored under default DSH-only config.
   await mkdir(join(project, ".claude", "rules"), { recursive: true });
-  const userRules = join(base, "user-rules");
+  await writeFile(join(project, ".claude", "rules", "legacy.md"), "# Legacy\n\nMUST_NOT_LOAD_CLAUDE_RULE.\n");
+
+  const userRules = join(dshHome, "rules");
   await mkdir(userRules, { recursive: true });
   await writeFile(join(userRules, "global.md"), "# Global\n\nAlways apply this user rule.\n");
-  await writeFile(join(project, ".claude", "rules", "always.md"), "# Always\n\nProject unconditional rule.\n");
-  const pathRule = join(project, ".claude", "rules", "ts.md");
+  await writeFile(join(project, ".dsh", "rules", "always.md"), "# Always\n\nProject unconditional rule.\n");
+  const pathRule = join(project, ".dsh", "rules", "ts.md");
   await writeFile(
     pathRule,
-    "---\npaths:\n  - \"src/**/*.ts\"\n---\n# TypeScript\n\nUse strict types.\n"
+    '---\npaths:\n  - "src/**/*.ts"\n---\n# TypeScript\n\nUse strict types.\n'
   );
   const memoryRoot = join(base, "memory");
   const memoryDir = join(memoryRoot, projectKey(project));
@@ -102,11 +116,8 @@ test("rules: unconditional, path-scoped, dedupe, updates and subagent skip", { s
     logger: { warn() {} }
   };
 
-  plugin.apply(ctx, {
-    root: memoryRoot,
-    userRuleDirs: [userRules],
-    projectRuleDirs: [".claude/rules"]
-  });
+  // Mount with default userRuleDirs (["rules"] -> $DSH_HOME/rules) and projectRuleDirs ([".dsh/rules"]).
+  plugin.apply(ctx, { root: memoryRoot });
 
   const agent = fakeAgent(cwd);
   const user = createUserMessage({ content: [{ type: "text", text: "hello" }], source: { kind: "user" } });
@@ -122,7 +133,13 @@ test("rules: unconditional, path-scoped, dedupe, updates and subagent skip", { s
   assert.match(firstRules[0].content[0].text, /Always apply this user rule/);
   assert.match(firstRules[0].content[0].text, /Project unconditional rule/);
   assert.doesNotMatch(firstRules[0].content[0].text, /Use strict types/);
+  assert.doesNotMatch(firstRules[0].content[0].text, /MUST_NOT_LOAD_CLAUDE_RULE/);
   assert.equal(firstRules[0].source.rules.length, 2);
+  assert.equal(
+    firstRules[0].source.rules.every((rule) => !/\.claude/i.test(rule.path)),
+    true,
+    "default config must not load any rules from .claude/rules or ~/.claude/rules"
+  );
 
   const second = await runPreStep(
     { agent, messages: first.messages, step: 2, signal: new AbortController().signal },
@@ -156,7 +173,7 @@ test("rules: unconditional, path-scoped, dedupe, updates and subagent skip", { s
 
   await writeFile(
     pathRule,
-    "---\npaths:\n  - \"src/**/*.ts\"\n---\n# TypeScript\n\nUse strict types and no any.\n"
+    '---\npaths:\n  - "src/**/*.ts"\n---\n# TypeScript\n\nUse strict types and no any.\n'
   );
   const fifth = await runPreStep(
     { agent, messages: fourth.messages, step: 5, signal: new AbortController().signal },
@@ -183,8 +200,8 @@ test("rules: unconditional, path-scoped, dedupe, updates and subagent skip", { s
 
   // write/edit trigger path-scoped rules; errored and non-file tools do not.
   await writeFile(
-    join(project, ".claude", "rules", "docs.md"),
-    "---\npaths:\n  - \"docs/**/*.md\"\n---\n# Docs\n\nKeep docs crisp.\n"
+    join(project, ".dsh", "rules", "docs.md"),
+    '---\npaths:\n  - "docs/**/*.md"\n---\n# Docs\n\nKeep docs crisp.\n'
   );
   const triggerAgent = fakeAgent(cwd);
   const baseStep = await runPreStep(
@@ -221,19 +238,123 @@ test("rules: unconditional, path-scoped, dedupe, updates and subagent skip", { s
   assert.equal(triggeredRules.length, 2);
   assert.match(triggeredRules[1].content[0].text, /Keep docs crisp/);
 
-  // Compaction drops rules from surface -> re-injected on next step.
-  const compacted = fakeAgent(cwd, {
+  // Compaction resets touched paths on the SAME session: unconditional rules re-inject,
+  // while path-scoped rules wait until files are touched again.
+  const surfaceLog = [];
+  const compactAgent = fakeAgent(cwd, {
     session: {
       header: { cwd, delegationDepth: 0 },
-      surface: { nodes: [] },
-      eventAt() {
-        return undefined;
+      surface: { nodes: [], replaceGeneration: 0 },
+      eventAt(seq) {
+        const data = surfaceLog[seq];
+        return data ? { type: "user/message", data } : undefined;
       }
     }
   });
-  const reinjected = await runPreStep(
-    { agent: compacted, messages: [], step: 4, signal: new AbortController().signal },
+  const pushSurface = (msgs) => {
+    for (const msg of msgs) {
+      compactAgent.session.surface.nodes.push(surfaceLog.length);
+      surfaceLog.push(msg);
+    }
+  };
+  const c1 = await runPreStep(
+    { agent: compactAgent, messages: [], step: 1, signal: new AbortController().signal },
     async () => ({ kind: "enter", messages: [user] })
   );
-  assert.equal(reinjected.messages.filter((message) => message.source.kind === "auto-rules").length, 1);
+  pushSurface(c1.messages);
+
+  for (const handler of toolResultHandlers) {
+    handler(
+      { name: "read", arguments: { file_path: "src/b.ts" }, agent: compactAgent, signal: new AbortController().signal },
+      { isError: false }
+    );
+  }
+  // Immediate post-tool continuation step injects ts.md right away.
+  const c2 = await runPreStep(
+    { agent: compactAgent, messages: [], step: 2, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [] })
+  );
+  const c2Rules = c2.messages.filter((message) => message.source.kind === "auto-rules");
+  assert.equal(c2Rules.length, 1);
+  assert.match(c2Rules[0].content[0].text, /no any/);
+  pushSurface(c2.messages);
+
+  // Simulate compaction replacing surface nodes with a single summary node.
+  const summaryIdx = surfaceLog.length;
+  surfaceLog.push(createUserMessage({ content: [{ type: "text", text: "summary" }], source: { kind: "user" } }));
+  compactAgent.session.surface.nodes = [summaryIdx];
+  compactAgent.session.surface.replaceGeneration = 1;
+
+  const c3 = await runPreStep(
+    { agent: compactAgent, messages: [], step: 3, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  const c3Rules = c3.messages.filter((message) => message.source.kind === "auto-rules");
+  assert.equal(c3Rules.length, 1);
+  assert.match(c3Rules[0].content[0].text, /Always apply this user rule/);
+  assert.match(c3Rules[0].content[0].text, /Project unconditional rule/);
+  assert.doesNotMatch(
+    c3Rules[0].content[0].text,
+    /no any/,
+    "compaction must reset touched paths so path-scoped rules reload on demand"
+  );
+  pushSurface(c3.messages);
+
+  // Re-touching a matching file after compaction re-injects the path-scoped rule immediately.
+  for (const handler of toolResultHandlers) {
+    handler(
+      { name: "read", arguments: { file_path: "src/c.ts" }, agent: compactAgent, signal: new AbortController().signal },
+      { isError: false }
+    );
+  }
+  const c4 = await runPreStep(
+    { agent: compactAgent, messages: [], step: 4, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [] })
+  );
+  const c4Rules = c4.messages.filter((message) => message.source.kind === "auto-rules");
+  assert.equal(c4Rules.length, 1);
+  assert.match(c4Rules[0].content[0].text, /no any/);
+
+  // Post-filter maxRules budget: unmatched path-scoped rules must not crowd out unconditional rules.
+  const budgetProject = join(base, "budget-repo");
+  await mkdir(join(budgetProject, ".git"), { recursive: true });
+  await mkdir(join(budgetProject, ".dsh", "rules"), { recursive: true });
+  for (let i = 1; i <= 5; i += 1) {
+    await writeFile(
+      join(budgetProject, ".dsh", "rules", `aaa-unmatched-${i}.md`),
+      '---\npaths:\n  - "never-touched/**/*.rs"\n---\nUnmatched rule.\n'
+    );
+  }
+  await writeFile(join(budgetProject, ".dsh", "rules", "zzz-keep-1.md"), "Unconditional one.\n");
+  await writeFile(join(budgetProject, ".dsh", "rules", "zzz-keep-2.md"), "Unconditional two.\n");
+
+  const budgetHandlers = new Map();
+  const budgetCtx = {
+    systemPrompt: { section() {}, getSectionOrder() { return 2400; } },
+    tools: { register() {} },
+    on(event, listener) {
+      const chain = budgetHandlers.get(event) ?? [];
+      chain.push(listener);
+      budgetHandlers.set(event, chain);
+    },
+    workingDirectory: { async ensure() { return budgetProject; } },
+    logger: { warn() {} }
+  };
+  plugin.apply(budgetCtx, {
+    root: join(base, "budget-memory"),
+    inject: false,
+    guidance: false,
+    userRuleDirs: [],
+    maxRules: 2
+  });
+  const budgetAgent = fakeAgent(budgetProject);
+  const budgetStep = await budgetHandlers.get("agent/pre-step")[1](
+    { agent: budgetAgent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  const budgetRules = budgetStep.messages.filter((message) => message.source.kind === "auto-rules");
+  assert.equal(budgetRules.length, 1);
+  assert.equal(budgetRules[0].source.rules.length, 2);
+  assert.match(budgetRules[0].content[0].text, /Unconditional one/);
+  assert.match(budgetRules[0].content[0].text, /Unconditional two/);
 });

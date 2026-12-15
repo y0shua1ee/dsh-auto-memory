@@ -15,6 +15,8 @@ export interface MemoryStoreOptions {
     maxIndexBytes: number;
     maxIndexLines?: number;
     maxFiles: number;
+    lockStaleMs?: number;
+    lockTimeoutMs?: number;
 }
 export interface IndexMissing {
     exists: false;
@@ -102,9 +104,9 @@ export interface RenameResult {
  *
  * Every path is virtual: `/memories` is the directory and
  * `/memories/MEMORY.md` is the index. The store refuses traversal, symlinks,
- * non-Markdown files, and writes that would exceed the configured limits.
- * Mutations are serialized per store instance, so two tool calls from the same
- * process cannot interleave a read-modify-write cycle.
+ * Windows reserved names, non-canonical `MEMORY.md` casing, non-Markdown files,
+ * and writes that would exceed the configured limits. Mutations are serialized
+ * both in-process and across processes via a directory-level lockfile.
  */
 export declare class MemoryStore {
     #private;
@@ -113,7 +115,7 @@ export declare class MemoryStore {
     readonly maxIndexBytes: number;
     readonly maxIndexLines: number;
     readonly maxFiles: number;
-    constructor({ root, maxFileBytes, maxIndexBytes, maxIndexLines, maxFiles }: MemoryStoreOptions);
+    constructor({ root, maxFileBytes, maxIndexBytes, maxIndexLines, maxFiles, lockStaleMs, lockTimeoutMs }: MemoryStoreOptions);
     /**
      * Parse a model-supplied virtual path.
      *
@@ -124,7 +126,7 @@ export declare class MemoryStore {
     /**
      * Read the index, if it exists.
      */
-    index(): Promise<IndexSnapshot>;
+    index(signal?: AbortSignal): Promise<IndexSnapshot>;
     /**
      * Compare the index against the 200-line and 25KB injection budget.
      *
@@ -136,34 +138,34 @@ export declare class MemoryStore {
     /**
      * List the root or one subtree.
      */
-    list(relativePath?: string): Promise<ListEntry[]>;
+    list(relativePath?: string, signal?: AbortSignal): Promise<ListEntry[]>;
     /**
      * Read one file or list one directory.
      */
-    view(relativePath?: string): Promise<ViewResult>;
+    view(relativePath?: string, signal?: AbortSignal): Promise<ViewResult>;
     /**
      * Create a new file. Creating a topic file also appends an index entry when
      * the index exists and does not already link the file, and reports what its
      * frontmatter is missing without refusing the write.
      */
-    create(relativePath: string, text?: string): Promise<CreateResult>;
+    create(relativePath: string, text?: string, signal?: AbortSignal): Promise<CreateResult>;
     /**
      * Replace exactly one occurrence of `oldStr`. Editing a topic file also
      * refreshes its index line when that line still matches the old frontmatter.
      */
-    strReplace(relativePath: string, oldStr: string, newStr?: string): Promise<EditResult>;
+    strReplace(relativePath: string, oldStr: string, newStr?: string, signal?: AbortSignal): Promise<EditResult>;
     /**
      * Insert text at a zero-based line index. Like `strReplace`, it refreshes a
      * topic file's index line that still matches the old frontmatter.
      */
-    insert(relativePath: string, line: number | undefined, text: string): Promise<InsertResult>;
+    insert(relativePath: string, line: number | undefined, text: string, signal?: AbortSignal): Promise<InsertResult>;
     /**
      * Delete one file. Deleting a topic file also removes index lines that link it.
      */
-    delete(relativePath: string): Promise<DeleteResult>;
+    delete(relativePath: string, signal?: AbortSignal): Promise<DeleteResult>;
     /**
      * Rename one file. Links in the index follow the file, and a title still
      * generated from the old file name follows the new one.
      */
-    rename(oldPath: string, newPath: string): Promise<RenameResult>;
+    rename(oldPath: string, newPath: string, signal?: AbortSignal): Promise<RenameResult>;
 }

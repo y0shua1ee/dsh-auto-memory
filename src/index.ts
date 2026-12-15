@@ -6,7 +6,13 @@ import type { ConfigShape, ResolvedConfig } from "./config.js";
 import { buildGuidance } from "./guidance.js";
 import { createPreStepHandler } from "./inject.js";
 import { createRulesFeature } from "./rules-inject.js";
-import { displayPath, findProjectLocation, memoryDirectory, projectKey } from "./paths.js";
+import {
+  displayPath,
+  findProjectLocation,
+  memoryDirectory,
+  normalizePathKey,
+  projectKey
+} from "./paths.js";
 import { MemoryError, MemoryStore } from "./store.js";
 import { buildMemoryToolOptions } from "./tool.js";
 import type { MemoryToolArgs, MemoryToolResult } from "./tool.js";
@@ -22,40 +28,55 @@ export const inject = ["tools", "systemPrompt", "workingDirectory"] as const;
 
 const SECTION_ORDER_KEY = "TOOL_GOAL";
 
-interface CachedProject {
-  projectRoot: string;
+interface CachedStore {
   key: string;
   dir: string;
   dirLabel: string;
   store: MemoryStore;
 }
 
-interface Project extends CachedProject {
+interface Project extends CachedStore {
+  projectRoot: string;
   cwd: string;
   ruleRoot: string;
 }
 
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return (
+    error instanceof Error &&
+    typeof (error as NodeJS.ErrnoException).code === "string" &&
+    (error as NodeJS.ErrnoException).code!.length > 0
+  );
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (error instanceof Error && error.name === "AbortError") return true;
+  return isErrnoException(error) && error.code === "ABORT_ERR";
+}
+
 /**
- * Cache one store per project root, not per working directory: sessions opened
- * in different subdirectories of one checkout must share the same memory
- * directory and the same mutation queue.
+ * Cache one `MemoryStore` per normalized on-disk memory directory (`dir`),
+ * not per `projectRoot`: sessions opened in subdirectories, linked worktrees,
+ * differently-cased Windows paths, or colliding keys that map to the same
+ * directory must share one `MemoryStore` and one mutation queue.
  */
 function createProjectResolver(
   ctx: PluginContext,
   config: ResolvedConfig
 ): { resolve: (agent: Agent, signal?: AbortSignal) => Promise<Project> } {
-  const projects = new Map<string, CachedProject>();
+  const stores = new Map<string, CachedStore>();
   return {
     async resolve(agent: Agent, signal?: AbortSignal): Promise<Project> {
       const cwd = await ctx.workingDirectory.ensure(agent, signal);
       const location = await findProjectLocation(cwd, config.projectRootMarkers, signal);
       const projectRoot = location.projectRoot;
-      let project = projects.get(projectRoot);
-      if (project === undefined) {
-        const key = projectKey(projectRoot);
-        const dir = memoryDirectory(config.memoryRoot, key);
-        project = {
-          projectRoot,
+      const key = projectKey(projectRoot);
+      const dir = memoryDirectory(config.memoryRoot, key);
+      const dirKey = normalizePathKey(dir);
+      let cached = stores.get(dirKey);
+      if (cached === undefined) {
+        cached = {
           key,
           dir,
           dirLabel: displayPath(dir),
@@ -67,9 +88,14 @@ function createProjectResolver(
             maxFiles: config.maxFiles
           })
         };
-        projects.set(projectRoot, project);
+        stores.set(dirKey, cached);
       }
-      return { ...project, cwd, ruleRoot: location.ruleRoot };
+      return {
+        ...cached,
+        projectRoot,
+        cwd,
+        ruleRoot: location.ruleRoot
+      };
     }
   };
 }
@@ -95,7 +121,11 @@ export function apply(ctx: PluginContext, config?: Partial<ConfigShape>): void {
     });
   }
 
-  const options = buildMemoryToolOptions({ projectFor: projects.resolve });
+  const options = buildMemoryToolOptions({
+    projectFor: projects.resolve,
+    inject: resolved.inject,
+    memoryRootLabel: displayPath(resolved.memoryRoot)
+  });
   ctx.tools.register(
     defineTool({
       ...options,
@@ -103,7 +133,19 @@ export function apply(ctx: PluginContext, config?: Partial<ConfigShape>): void {
         try {
           return await options.execute(args, exec);
         } catch (error) {
-          if (error instanceof MemoryError) throw new HarnessError(error.message, error.code);
+          if (error instanceof MemoryError) {
+            throw new HarnessError(error.message, error.code, { cause: error });
+          }
+          if (error instanceof HarnessError) throw error;
+          if (isAbortError(error, exec.signal)) throw error;
+          if (isErrnoException(error)) {
+            const suffix = /^[A-Z0-9_]+$/u.test(error.code ?? "") ? error.code : "ERROR";
+            throw new HarnessError(
+              `memory operation failed (${error.code}): ${error.message}`,
+              `MEMORY_FS_${suffix}`,
+              { cause: error }
+            );
+          }
           throw error;
         }
       }

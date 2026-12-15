@@ -10,7 +10,7 @@ import {
   rm,
   writeFile
 } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { MEMORY_NAME, memoryFrontmatterIssues, parseMemory, touchModified } from "./memory-frontmatter.js";
 import type { MemoryIssue } from "./memory-frontmatter.js";
 
@@ -27,15 +27,30 @@ export const INDEX_HEADER = `# Project memory
 `;
 
 const MAX_PATH_SEGMENTS = 4;
-const MAX_RELATIVE_PATH_LENGTH = 200;
+const MAX_SEGMENT_BYTES = 200;
+const MAX_RELATIVE_PATH_BYTES = 200;
 const MAX_LIST_DEPTH = MAX_PATH_SEGMENTS;
 /** Safety cap for reading and rewriting the index; the injected budget is separate. */
 const MAX_INDEX_SOURCE_BYTES = 4 * 1024 * 1024;
 const NEAR_LIMIT_LINES = 10;
 const NEAR_LIMIT_RATIO = 0.9;
 const SAFE_SEGMENT = /^[^\\/\u0000-\u001f\u007f:*?"<>|#%[\]()]+$/u;
+const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/iu;
 const INDEX_BULLET = /^(\s*[-*]\s*)/u;
 const CHECKBOX = /^\s*(?:[xX])?\s*$/u;
+
+const LOCK_FILE = ".memory.lock";
+const DEFAULT_LOCK_STALE_MS = 30_000;
+const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
+const LOCK_BASE_DELAY_MS = 10;
+const LOCK_MAX_DELAY_MS = 100;
+const LOCK_PID_GRACE_MS = 100;
+
+const WIN32_RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WIN32_LOCK_RETRY_CODES = WIN32_RENAME_RETRY_CODES;
+const WIN32_RENAME_MAX_ATTEMPTS = 5;
+const WIN32_RENAME_BASE_DELAY_MS = 20;
+const RM_RETRY_OPTIONS = { force: true, maxRetries: 5, retryDelay: 10 } as const;
 
 /** A memory operation failed with a model-actionable reason. */
 export class MemoryError extends Error {
@@ -53,11 +68,114 @@ function byteLength(value: string): number {
 }
 
 function lineCount(value: string): number {
-  return value.length === 0 ? 0 : value.split("\n").length;
+  if (value.length === 0) return 0;
+  const trimmed = value.endsWith("\r\n")
+    ? value.slice(0, -2)
+    : value.endsWith("\n")
+      ? value.slice(0, -1)
+      : value;
+  return trimmed.length === 0 ? 1 : trimmed.split(/\r?\n/u).length;
 }
 
 function needsAngle(target: string): boolean {
   return /\s/u.test(target);
+}
+
+function isIndexPath(relativePath: string): boolean {
+  return relativePath.toLowerCase() === INDEX_FILE.toLowerCase();
+}
+
+function assertCanonicalIndexCasing(relativePath: string): void {
+  if (isIndexPath(relativePath) && relativePath !== INDEX_FILE) {
+    throw new MemoryError(
+      `index path must use exact casing ${VIRTUAL_ROOT}/${INDEX_FILE}`,
+      "MEMORY_INVALID_PATH"
+    );
+  }
+}
+
+function assertNoReservedWindowsName(segment: string): void {
+  const base = segment.split(".")[0].trimEnd();
+  if (WINDOWS_RESERVED_NAME.test(base)) {
+    throw new MemoryError(
+      `path segment ${JSON.stringify(segment)} uses a reserved Windows device name`,
+      "MEMORY_INVALID_PATH"
+    );
+  }
+}
+
+function decodeUtf8Prefix(slice: Buffer): string {
+  let end = slice.length;
+  if (end > 0) {
+    let lead = end - 1;
+    while (lead > 0 && end - lead < 4 && (slice[lead] & 0b1100_0000) === 0b1000_0000) {
+      lead -= 1;
+    }
+    const first = slice[lead];
+    let expected = 1;
+    if ((first & 0b1110_0000) === 0b1100_0000) expected = 2;
+    else if ((first & 0b1111_0000) === 0b1110_0000) expected = 3;
+    else if ((first & 0b1111_1000) === 0b1111_0000) expected = 4;
+    if (expected > 1 && end - lead < expected) {
+      end = lead;
+    }
+  }
+  return slice.subarray(0, end).toString("utf8");
+}
+
+function sliceSafe(value: string, maxUnits: number): string {
+  if (value.length <= maxUnits) return value;
+  let end = maxUnits;
+  const last = value.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      rejectPromise(signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function renameWithRetry(from: string, to: string, signal?: AbortSignal): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    signal?.throwIfAborted();
+    try {
+      await renameFile(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        process.platform !== "win32" ||
+        code === undefined ||
+        !WIN32_RENAME_RETRY_CODES.has(code) ||
+        attempt + 1 >= WIN32_RENAME_MAX_ATTEMPTS
+      ) {
+        throw error;
+      }
+      await sleep(WIN32_RENAME_BASE_DELAY_MS * 2 ** attempt, signal);
+    }
+  }
+}
+
+function isProcessMissing(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
 }
 
 interface IndexEntry {
@@ -86,6 +204,8 @@ export interface MemoryStoreOptions {
   maxIndexBytes: number;
   maxIndexLines?: number;
   maxFiles: number;
+  lockStaleMs?: number;
+  lockTimeoutMs?: number;
 }
 
 export interface IndexMissing {
@@ -230,7 +350,7 @@ function leadingLink(line: string, open: number): { title: string; targetStart: 
  * links inside a hook never identify the line. A line whose title contains
  * nested brackets is handled by bracket matching; v0.3.0 wrote unescaped
  * names as titles, so a malformed legacy title can still be recognized by the
- * first link after the opening `[`.
+ * first link after the opening `[` when no second `[` link starts in between.
  */
 function parseIndexLine(line: string, target: string): IndexEntry | undefined {
   const cr = line.endsWith("\r") ? "\r" : "";
@@ -254,18 +374,20 @@ function parseIndexLine(line: string, target: string): IndexEntry | undefined {
     };
   }
 
-  // `- [ ] [name](target)` is a task list, not an index line.
+  // `- [ ] [name](target)` is a task list, and `- [foo] bar [baz](target)` has
+  // a separate link after `[foo]`, not a single leading entry link.
+  const firstLink = text.indexOf("](", open + 1);
+  if (firstLink === -1) return undefined;
   const firstClose = text.indexOf("]", open + 1);
-  if (firstClose !== -1) {
+  if (firstClose !== -1 && firstClose < firstLink) {
     const box = text.slice(open + 1, firstClose);
     if (CHECKBOX.test(box) && text.indexOf("[", firstClose + 1) !== -1) return undefined;
-    if (text.slice(firstClose + 1).trimStart().startsWith("[")) return undefined;
+    const between = text.slice(firstClose + 1, firstLink);
+    if (between.includes("[")) return undefined;
   }
 
   // A legacy title such as `- [a]b](target)` lacks a bracket before the
   // destination; fall back to the first link, which is still the entry link.
-  const firstLink = text.indexOf("](", open + 1);
-  if (firstLink === -1) return undefined;
   const hookAt = text.indexOf(" — ", open + 1);
   if (hookAt !== -1 && firstLink > hookAt) return undefined;
   const destination = readTarget(text, firstLink + 2);
@@ -299,7 +421,7 @@ function introducedProblems(
   after: string,
   previousPath: string = relativePath
 ): string[] {
-  if (relativePath === INDEX_FILE) return [];
+  if (isIndexPath(relativePath)) return [];
   const known = new Set(frontmatterIssues(previousPath, before).map((issue) => issue.code));
   return frontmatterIssues(relativePath, after)
     .filter((issue) => !known.has(issue.code))
@@ -315,9 +437,9 @@ function virtual(relativePath: string): string {
  *
  * Every path is virtual: `/memories` is the directory and
  * `/memories/MEMORY.md` is the index. The store refuses traversal, symlinks,
- * non-Markdown files, and writes that would exceed the configured limits.
- * Mutations are serialized per store instance, so two tool calls from the same
- * process cannot interleave a read-modify-write cycle.
+ * Windows reserved names, non-canonical `MEMORY.md` casing, non-Markdown files,
+ * and writes that would exceed the configured limits. Mutations are serialized
+ * both in-process and across processes via a directory-level lockfile.
  */
 export class MemoryStore {
   readonly root: string;
@@ -326,19 +448,132 @@ export class MemoryStore {
   readonly maxIndexLines: number;
   readonly maxFiles: number;
 
+  readonly #lockStaleMs: number;
+  readonly #lockTimeoutMs: number;
   #queue: Promise<void> = Promise.resolve();
 
-  constructor({ root, maxFileBytes, maxIndexBytes, maxIndexLines = 200, maxFiles }: MemoryStoreOptions) {
+  constructor({
+    root,
+    maxFileBytes,
+    maxIndexBytes,
+    maxIndexLines = 200,
+    maxFiles,
+    lockStaleMs = DEFAULT_LOCK_STALE_MS,
+    lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS
+  }: MemoryStoreOptions) {
     this.root = resolve(root);
     this.maxFileBytes = maxFileBytes;
     this.maxIndexBytes = maxIndexBytes;
     this.maxIndexLines = maxIndexLines;
     this.maxFiles = maxFiles;
+    this.#lockStaleMs = lockStaleMs;
+    this.#lockTimeoutMs = lockTimeoutMs;
+  }
+
+  /** Acquire a directory-level lockfile (`O_EXCL`) with stale recovery and backoff. */
+  async #withLock<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
+    await this.#assertSafeAncestors("");
+    await mkdir(this.root, { recursive: true });
+
+    const lockPath = join(this.root, LOCK_FILE);
+    const token = `${process.pid}:${randomUUID()}`;
+    const deadline = Date.now() + this.#lockTimeoutMs;
+    let delay = LOCK_BASE_DELAY_MS;
+    let lastNonExistError: unknown;
+
+    for (;;) {
+      signal?.throwIfAborted();
+      try {
+        const handle = await open(lockPath, "wx", 0o600);
+        try {
+          await handle.writeFile(
+            JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }),
+            "utf8"
+          );
+        } catch (writeError) {
+          await handle.close().catch(() => undefined);
+          await rm(lockPath, RM_RETRY_OPTIONS).catch(() => undefined);
+          throw writeError;
+        }
+        await handle.close();
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const isWinTransient =
+          process.platform === "win32" && code !== undefined && WIN32_LOCK_RETRY_CODES.has(code);
+        if (code !== "EEXIST" && !isWinTransient) throw error;
+
+        if (code === "EEXIST") {
+          lastNonExistError = undefined;
+          const info = await this.#lstat(lockPath);
+          if (info !== undefined) {
+            const age = Date.now() - info.mtimeMs;
+            let stale = age > this.#lockStaleMs;
+            if (!stale && age > LOCK_PID_GRACE_MS && info.isFile()) {
+              const raw = await readFile(lockPath, "utf8").catch(() => undefined);
+              if (raw !== undefined) {
+                try {
+                  const parsed = JSON.parse(raw) as { pid?: unknown };
+                  if (
+                    typeof parsed.pid === "number" &&
+                    Number.isInteger(parsed.pid) &&
+                    parsed.pid > 0 &&
+                    parsed.pid !== process.pid &&
+                    isProcessMissing(parsed.pid)
+                  ) {
+                    stale = true;
+                  }
+                } catch {
+                  // Non-JSON or still being written; rely on mtime age threshold.
+                }
+              }
+            }
+            if (stale) {
+              await rm(lockPath, RM_RETRY_OPTIONS).catch(() => undefined);
+              continue;
+            }
+          }
+        } else {
+          lastNonExistError = error;
+        }
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          if (lastNonExistError !== undefined) throw lastNonExistError;
+          throw new MemoryError(
+            "timed out waiting for the memory directory lock",
+            "MEMORY_LOCK_TIMEOUT"
+          );
+        }
+        await sleep(Math.min(delay, remaining), signal);
+        delay = Math.min(delay * 2, LOCK_MAX_DELAY_MS);
+      }
+    }
+
+    try {
+      signal?.throwIfAborted();
+      return await operation();
+    } finally {
+      try {
+        const current = await readFile(lockPath, "utf8").catch(() => undefined);
+        if (current !== undefined && current.includes(token)) {
+          await rm(lockPath, RM_RETRY_OPTIONS);
+        }
+      } catch {
+        // Best-effort lock cleanup.
+      }
+    }
   }
 
   /** Run one mutation after every earlier mutation and return its result. */
-  #run<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.#queue.then(operation, operation);
+  #run<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
+    const execute = async (): Promise<T> => {
+      signal?.throwIfAborted();
+      return this.#withLock(operation, signal);
+    };
+    const result = this.#queue.then(execute, execute);
     this.#queue = result.then(
       () => undefined,
       () => undefined
@@ -376,8 +611,11 @@ export class MemoryStore {
       if (segment === "." || segment === ".." || segment.startsWith(".")) {
         throw new MemoryError("path must not contain relative or hidden segments", "MEMORY_INVALID_PATH");
       }
-      if (/[. ]$/u.test(segment)) {
-        throw new MemoryError("path segments must not end with a dot or space", "MEMORY_INVALID_PATH");
+      if (/^\s/u.test(segment)) {
+        throw new MemoryError("path segments must not start with whitespace", "MEMORY_INVALID_PATH");
+      }
+      if (/[.\s]$/u.test(segment)) {
+        throw new MemoryError("path segments must not end with a dot or whitespace", "MEMORY_INVALID_PATH");
       }
       if (!SAFE_SEGMENT.test(segment)) {
         throw new MemoryError(
@@ -385,16 +623,28 @@ export class MemoryStore {
           "MEMORY_INVALID_PATH"
         );
       }
+      assertNoReservedWindowsName(segment);
+      if (byteLength(segment) > MAX_SEGMENT_BYTES) {
+        throw new MemoryError("path segment is too long", "MEMORY_INVALID_PATH");
+      }
     }
-    if (relativePath.length > MAX_RELATIVE_PATH_LENGTH) {
+    const joined = segments.join("/");
+    if (byteLength(joined) > MAX_RELATIVE_PATH_BYTES) {
       throw new MemoryError("path is too long", "MEMORY_INVALID_PATH");
     }
-    return segments.join("/");
+    assertCanonicalIndexCasing(joined);
+    return joined;
   }
 
   #assertFile(relativePath: string): string {
     if (relativePath.length === 0) {
       throw new MemoryError("this command requires a file path under /memories", "MEMORY_INVALID_ARGUMENT");
+    }
+    assertCanonicalIndexCasing(relativePath);
+    for (const segment of relativePath.split("/")) {
+      if (segment.length > 0) {
+        assertNoReservedWindowsName(segment);
+      }
     }
     if (extname(relativePath).toLowerCase() !== ".md") {
       throw new MemoryError("memory files must use the .md extension", "MEMORY_INVALID_PATH");
@@ -403,12 +653,13 @@ export class MemoryStore {
   }
 
   #readLimit(relativePath: string): number {
-    return relativePath === INDEX_FILE ? MAX_INDEX_SOURCE_BYTES : this.maxFileBytes;
+    return isIndexPath(relativePath) ? MAX_INDEX_SOURCE_BYTES : this.maxFileBytes;
   }
 
   #absolute(relativePath: string): string {
     const target = resolve(this.root, relativePath);
-    if (target !== this.root && !target.startsWith(this.root + sep)) {
+    const rel = relative(this.root, target);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel)) {
       throw new MemoryError("path escapes the memory directory", "MEMORY_INVALID_PATH");
     }
     return target;
@@ -425,6 +676,16 @@ export class MemoryStore {
   }
 
   async #assertSafeAncestors(relativePath: string): Promise<void> {
+    const rootInfo = await this.#lstat(this.root);
+    if (rootInfo !== undefined) {
+      if (rootInfo.isSymbolicLink()) {
+        throw new MemoryError("memory directory is a symbolic link", "MEMORY_SYMLINK");
+      }
+      if (!rootInfo.isDirectory()) {
+        throw new MemoryError("memory directory is not a directory", "MEMORY_NOT_A_DIRECTORY");
+      }
+    }
+    if (relativePath.length === 0) return;
     const segments = relativePath.split("/").slice(0, -1);
     let current = this.root;
     for (const segment of segments) {
@@ -460,7 +721,8 @@ export class MemoryStore {
       );
     }
     const content = await readFile(absolutePath, "utf8");
-    if (Buffer.byteLength(content, "utf8") > limit) {
+    const size = byteLength(content);
+    if (size > limit) {
       throw new MemoryError(
         `${virtual(relativePath)} grew above the ${limit}-byte read limit`,
         "MEMORY_TOO_LARGE"
@@ -469,10 +731,10 @@ export class MemoryStore {
     if (content.includes("\0")) {
       throw new MemoryError(`${virtual(relativePath)} is not a text file`, "MEMORY_NOT_A_FILE");
     }
-    return { content, size: info.size, mtimeMs: info.mtimeMs };
+    return { content, size, mtimeMs: info.mtimeMs };
   }
 
-  async #atomicWrite(relativePath: string, content: string): Promise<WriteInfo> {
+  async #atomicWrite(relativePath: string, content: string, signal?: AbortSignal): Promise<WriteInfo> {
     if (content.includes("\0")) {
       throw new MemoryError("memory files must be text without NUL bytes", "MEMORY_INVALID_ARGUMENT");
     }
@@ -482,9 +744,9 @@ export class MemoryStore {
     const temporary = join(dirname(absolutePath), `.${basename(absolutePath)}.${randomUUID()}.tmp`);
     await writeFile(temporary, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
     try {
-      await renameFile(temporary, absolutePath);
+      await renameWithRetry(temporary, absolutePath, signal);
     } catch (error) {
-      await rm(temporary, { force: true });
+      await rm(temporary, RM_RETRY_OPTIONS);
       throw error;
     }
     return { bytes: byteLength(content), lines: lineCount(content) };
@@ -492,7 +754,7 @@ export class MemoryStore {
 
   #assertWithinFileBudget(relativePath: string, content: string): number {
     const bytes = byteLength(content);
-    if (relativePath === INDEX_FILE) {
+    if (isIndexPath(relativePath)) {
       if (bytes > MAX_INDEX_SOURCE_BYTES) {
         throw new MemoryError(
           `${INDEX_FILE} would be ${bytes} bytes, above the ${MAX_INDEX_SOURCE_BYTES}-byte safety limit; rewrite the index`,
@@ -510,7 +772,8 @@ export class MemoryStore {
     return bytes;
   }
 
-  async #list(relativePath: string): Promise<ListEntry[]> {
+  async #list(relativePath: string, signal?: AbortSignal): Promise<ListEntry[]> {
+    signal?.throwIfAborted();
     const absolutePath = this.#absolute(relativePath);
     await this.#assertSafeAncestors(relativePath);
     const info = await this.#lstat(absolutePath);
@@ -518,18 +781,22 @@ export class MemoryStore {
       if (relativePath.length === 0) return [];
       throw new MemoryError(`${virtual(relativePath)} does not exist`, "MEMORY_NOT_FOUND");
     }
-    if (info.isSymbolicLink() && relativePath.length > 0) {
+    if (info.isSymbolicLink()) {
       throw new MemoryError(`${virtual(relativePath)} is a symbolic link`, "MEMORY_SYMLINK");
     }
     if (!info.isDirectory()) {
       throw new MemoryError(`${virtual(relativePath)} is not a directory`, "MEMORY_NOT_A_DIRECTORY");
     }
+    const initialDepth = relativePath.length === 0 ? 0 : relativePath.split("/").length;
     const entries: ListEntry[] = [];
     const walk = async (directory: string, prefix: string, depth: number): Promise<void> => {
-      if (depth > MAX_LIST_DEPTH) return;
+      signal?.throwIfAborted();
+      const childDepth = depth + 1;
+      if (childDepth > MAX_LIST_DEPTH) return;
       const children = await readdir(directory, { withFileTypes: true });
       children.sort((left, right) => left.name.localeCompare(right.name));
       for (const child of children) {
+        signal?.throwIfAborted();
         if (child.name.startsWith(".")) continue;
         const childAbsolute = join(directory, child.name);
         const childRelative = prefix.length === 0 ? child.name : `${prefix}/${child.name}`;
@@ -537,13 +804,13 @@ export class MemoryStore {
         if (childInfo === undefined || childInfo.isSymbolicLink()) continue;
         if (childInfo.isDirectory()) {
           entries.push({ path: virtual(childRelative), kind: "directory", bytes: 0 });
-          await walk(childAbsolute, childRelative, depth + 1);
+          await walk(childAbsolute, childRelative, childDepth);
         } else if (childInfo.isFile()) {
           entries.push({ path: virtual(childRelative), kind: "file", bytes: childInfo.size });
         }
       }
     };
-    await walk(absolutePath, relativePath, 0);
+    await walk(absolutePath, relativePath, initialDepth);
     return entries;
   }
 
@@ -555,7 +822,9 @@ export class MemoryStore {
   /**
    * Read the index, if it exists.
    */
-  async index(): Promise<IndexSnapshot> {
+  async index(signal?: AbortSignal): Promise<IndexSnapshot> {
+    signal?.throwIfAborted();
+    await this.#assertSafeAncestors(INDEX_FILE);
     const absolutePath = this.#absolute(INDEX_FILE);
     const info = await this.#lstat(absolutePath);
     if (info === undefined) return { exists: false };
@@ -567,8 +836,19 @@ export class MemoryStore {
       const handle = await open(absolutePath, "r");
       try {
         const buffer = Buffer.alloc(MAX_INDEX_SOURCE_BYTES);
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-        const content = buffer.subarray(0, bytesRead).toString("utf8");
+        let totalRead = 0;
+        while (totalRead < buffer.length) {
+          signal?.throwIfAborted();
+          const { bytesRead } = await handle.read(
+            buffer,
+            totalRead,
+            buffer.length - totalRead,
+            totalRead
+          );
+          if (bytesRead === 0) break;
+          totalRead += bytesRead;
+        }
+        const content = decodeUtf8Prefix(buffer.subarray(0, totalRead));
         if (content.includes("\0")) {
           throw new MemoryError(`${INDEX_FILE} is not a text file`, "MEMORY_NOT_A_FILE");
         }
@@ -584,13 +864,17 @@ export class MemoryStore {
       }
     }
     const content = await readFile(absolutePath, "utf8");
-    if (Buffer.byteLength(content, "utf8") > MAX_INDEX_SOURCE_BYTES) {
-      throw new MemoryError(`${INDEX_FILE} grew above the ${MAX_INDEX_SOURCE_BYTES}-byte read limit`, "MEMORY_TOO_LARGE");
+    const size = byteLength(content);
+    if (size > MAX_INDEX_SOURCE_BYTES) {
+      throw new MemoryError(
+        `${INDEX_FILE} grew above the ${MAX_INDEX_SOURCE_BYTES}-byte read limit`,
+        "MEMORY_TOO_LARGE"
+      );
     }
     if (content.includes("\0")) {
       throw new MemoryError(`${INDEX_FILE} is not a text file`, "MEMORY_NOT_A_FILE");
     }
-    return { exists: true, content, bytes: info.size, mtimeMs: info.mtimeMs, truncated: false };
+    return { exists: true, content, bytes: size, mtimeMs: info.mtimeMs, truncated: false };
   }
 
   /**
@@ -623,15 +907,47 @@ export class MemoryStore {
     };
   }
 
-  async #checkIndexBudget(): Promise<{
+  async #snapshotIndexBudget(): Promise<IndexBudget | undefined> {
+    try {
+      const index = await this.index();
+      if (!index.exists) return undefined;
+      return this.indexBudget(index.content, index.truncated);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #checkIndexBudget(options: {
+    allowOverLimit?: boolean;
+    previous?: IndexBudget;
+    ignoreReadError?: boolean;
+  } = {}): Promise<{
     indexBudget?: IndexBudget;
     indexBudgetWarning?: string;
   }> {
-    const index = await this.index();
+    let index: IndexSnapshot;
+    try {
+      index = await this.index();
+    } catch (error) {
+      if (options.ignoreReadError) return {};
+      throw error;
+    }
     if (!index.exists) return {};
     const budget = this.indexBudget(index.content, index.truncated);
     if (budget.overLimit) {
+      const nonIncreasing =
+        options.previous !== undefined &&
+        budget.lines <= options.previous.lines &&
+        budget.bytes <= options.previous.bytes;
       const where = `${INDEX_FILE} is now ${budget.lines} lines / ${budget.bytes} bytes, over its ${budget.lineLimit}-line / ${budget.byteLimit}-byte read limit`;
+      if (options.allowOverLimit || nonIncreasing) {
+        return {
+          indexBudget: budget,
+          indexBudgetWarning:
+            `${where}. Rewrite the index: keep one line per memory, move detail into topic files, ` +
+            "and merge or drop stale entries."
+        };
+      }
       throw new MemoryError(
         `${where}. The change was applied. Rewrite the index: keep one line per memory, move detail into topic files, and merge or drop stale entries.`,
         "MEMORY_INDEX_OVER_LIMIT"
@@ -653,16 +969,21 @@ export class MemoryStore {
   /**
    * List the root or one subtree.
    */
-  async list(relativePath = ""): Promise<ListEntry[]> {
-    return this.#list(relativePath);
+  async list(relativePath = "", signal?: AbortSignal): Promise<ListEntry[]> {
+    return this.#list(relativePath, signal);
   }
 
   /**
    * Read one file or list one directory.
    */
-  async view(relativePath = ""): Promise<ViewResult> {
+  async view(relativePath = "", signal?: AbortSignal): Promise<ViewResult> {
+    signal?.throwIfAborted();
     if (relativePath.length === 0) {
-      return { kind: "directory", entries: await this.#list("") };
+      return { kind: "directory", entries: await this.#list("", signal) };
+    }
+    assertCanonicalIndexCasing(relativePath);
+    for (const segment of relativePath.split("/")) {
+      assertNoReservedWindowsName(segment);
     }
     const absolutePath = this.#absolute(relativePath);
     await this.#assertSafeAncestors(relativePath);
@@ -674,8 +995,9 @@ export class MemoryStore {
       throw new MemoryError(`${virtual(relativePath)} is a symbolic link`, "MEMORY_SYMLINK");
     }
     if (info.isDirectory()) {
-      return { kind: "directory", entries: await this.#list(relativePath) };
+      return { kind: "directory", entries: await this.#list(relativePath, signal) };
     }
+    this.#assertFile(relativePath);
     const read = await this.#readText(relativePath, this.#readLimit(relativePath));
     return {
       kind: "file",
@@ -690,13 +1012,16 @@ export class MemoryStore {
    * the index exists and does not already link the file, and reports what its
    * frontmatter is missing without refusing the write.
    */
-  async create(relativePath: string, text?: string): Promise<CreateResult> {
+  async create(relativePath: string, text?: string, signal?: AbortSignal): Promise<CreateResult> {
     this.#assertFile(relativePath);
     return this.#run(async () => {
       const absolutePath = this.#absolute(relativePath);
       await this.#assertSafeAncestors(relativePath);
       if (await this.#lstat(absolutePath)) {
-        throw new MemoryError(`${virtual(relativePath)} already exists; use str_replace or insert`, "MEMORY_ALREADY_EXISTS");
+        throw new MemoryError(
+          `${virtual(relativePath)} already exists; use str_replace or insert`,
+          "MEMORY_ALREADY_EXISTS"
+        );
       }
       if ((await this.#fileCount()) >= this.maxFiles) {
         throw new MemoryError(
@@ -704,27 +1029,30 @@ export class MemoryStore {
           "MEMORY_TOO_MANY_FILES"
         );
       }
+      const previousBudget = await this.#snapshotIndexBudget();
       const content = typeof text === "string" ? text : "";
-      const next =
-        relativePath === INDEX_FILE
-          ? content.trim().length === 0
-            ? INDEX_HEADER
-            : content
-          : touchModified(content);
+      const next = isIndexPath(relativePath)
+        ? content.trim().length === 0
+          ? INDEX_HEADER
+          : content
+        : touchModified(content);
       this.#assertWithinFileBudget(relativePath, next);
-      const written = await this.#atomicWrite(relativePath, next);
+      const written = await this.#atomicWrite(relativePath, next, signal);
       let indexWarning: string | undefined;
       let indexed = false;
       let frontmatterProblems: string[] = [];
-      if (relativePath !== INDEX_FILE) {
+      if (!isIndexPath(relativePath)) {
         frontmatterProblems = frontmatterIssues(relativePath, next).map((issue) => issue.message);
         try {
-          indexed = (await this.#linkIndex(relativePath, next)).updated;
+          indexed = (await this.#linkIndex(relativePath, next, signal)).updated;
         } catch (error) {
           indexWarning = `created the file, but could not update MEMORY.md: ${(error as Error).message}`;
         }
       }
-      const budget = await this.#checkIndexBudget();
+      const budget = await this.#checkIndexBudget({
+        previous: previousBudget,
+        ignoreReadError: !isIndexPath(relativePath)
+      });
       return {
         path: virtual(relativePath),
         ...written,
@@ -733,14 +1061,19 @@ export class MemoryStore {
         ...budget,
         frontmatterProblems
       };
-    });
+    }, signal);
   }
 
   /**
    * Replace exactly one occurrence of `oldStr`. Editing a topic file also
    * refreshes its index line when that line still matches the old frontmatter.
    */
-  async strReplace(relativePath: string, oldStr: string, newStr = ""): Promise<EditResult> {
+  async strReplace(
+    relativePath: string,
+    oldStr: string,
+    newStr = "",
+    signal?: AbortSignal
+  ): Promise<EditResult> {
     this.#assertFile(relativePath);
     if (typeof oldStr !== "string" || oldStr.length === 0) {
       throw new MemoryError("old_str must be a non-empty string", "MEMORY_INVALID_ARGUMENT");
@@ -749,23 +1082,35 @@ export class MemoryStore {
       throw new MemoryError("new_str must be a string", "MEMORY_INVALID_ARGUMENT");
     }
     return this.#run(async () => {
+      const previousBudget = await this.#snapshotIndexBudget();
       const current = await this.#readText(relativePath, this.#readLimit(relativePath));
-      const occurrences = current.content.split(oldStr).length - 1;
-      if (occurrences === 0) {
+      const firstIndex = current.content.indexOf(oldStr);
+      if (firstIndex === -1) {
         throw new MemoryError("old_str was not found; read the file again before editing", "MEMORY_NO_MATCH");
       }
-      if (occurrences > 1) {
+      const secondIndex = current.content.indexOf(oldStr, firstIndex + oldStr.length);
+      if (secondIndex !== -1) {
+        let occurrences = 2;
+        let searchFrom = secondIndex + oldStr.length;
+        while ((searchFrom = current.content.indexOf(oldStr, searchFrom)) !== -1) {
+          occurrences += 1;
+          searchFrom += oldStr.length;
+        }
         throw new MemoryError(
           `old_str occurs ${occurrences} times; include more surrounding text so it is unique`,
           "MEMORY_MULTIPLE_MATCHES"
         );
       }
-      const next = current.content.replace(oldStr, () => newStr);
-      const stamped = relativePath === INDEX_FILE ? next : touchModified(next);
+      const next =
+        current.content.slice(0, firstIndex) + newStr + current.content.slice(firstIndex + oldStr.length);
+      const stamped = isIndexPath(relativePath) ? next : touchModified(next);
       this.#assertWithinFileBudget(relativePath, stamped);
-      const written = await this.#atomicWrite(relativePath, stamped);
-      const sync = await this.#syncIndex(relativePath, current.content, stamped);
-      const budget = await this.#checkIndexBudget();
+      const written = await this.#atomicWrite(relativePath, stamped, signal);
+      const sync = await this.#syncIndex(relativePath, current.content, stamped, signal);
+      const budget = await this.#checkIndexBudget({
+        previous: previousBudget,
+        ignoreReadError: !isIndexPath(relativePath)
+      });
       return {
         path: virtual(relativePath),
         ...written,
@@ -773,14 +1118,19 @@ export class MemoryStore {
         ...budget,
         frontmatterProblems: introducedProblems(relativePath, current.content, stamped)
       };
-    });
+    }, signal);
   }
 
   /**
    * Insert text at a zero-based line index. Like `strReplace`, it refreshes a
    * topic file's index line that still matches the old frontmatter.
    */
-  async insert(relativePath: string, line: number | undefined, text: string): Promise<InsertResult> {
+  async insert(
+    relativePath: string,
+    line: number | undefined,
+    text: string,
+    signal?: AbortSignal
+  ): Promise<InsertResult> {
     this.#assertFile(relativePath);
     if (line === undefined || !Number.isSafeInteger(line) || line < 0) {
       throw new MemoryError("insert_line must be a non-negative integer", "MEMORY_INVALID_ARGUMENT");
@@ -789,16 +1139,29 @@ export class MemoryStore {
       throw new MemoryError("insert_text must be a non-empty string", "MEMORY_INVALID_ARGUMENT");
     }
     return this.#run(async () => {
+      const previousBudget = await this.#snapshotIndexBudget();
       const current = await this.#readText(relativePath, this.#readLimit(relativePath));
-      const lines = current.content.split("\n");
-      const at = Math.min(line, lines.length);
-      lines.splice(at, 0, ...text.split("\n"));
-      const next = lines.join("\n");
-      const stamped = relativePath === INDEX_FILE ? next : touchModified(next);
+      const eol = current.content.includes("\r\n") ? "\r\n" : "\n";
+      const inserted = text.split(/\r?\n/u);
+      let next: string;
+      let at: number;
+      if (current.content.length === 0) {
+        at = 0;
+        next = inserted.join(eol);
+      } else {
+        const lines = current.content.split(/\r?\n/u);
+        at = Math.min(line, lines.length);
+        lines.splice(at, 0, ...inserted);
+        next = lines.join(eol);
+      }
+      const stamped = isIndexPath(relativePath) ? next : touchModified(next);
       this.#assertWithinFileBudget(relativePath, stamped);
-      const written = await this.#atomicWrite(relativePath, stamped);
-      const sync = await this.#syncIndex(relativePath, current.content, stamped);
-      const budget = await this.#checkIndexBudget();
+      const written = await this.#atomicWrite(relativePath, stamped, signal);
+      const sync = await this.#syncIndex(relativePath, current.content, stamped, signal);
+      const budget = await this.#checkIndexBudget({
+        previous: previousBudget,
+        ignoreReadError: !isIndexPath(relativePath)
+      });
       return {
         path: virtual(relativePath),
         ...written,
@@ -807,13 +1170,13 @@ export class MemoryStore {
         ...budget,
         frontmatterProblems: introducedProblems(relativePath, current.content, stamped)
       };
-    });
+    }, signal);
   }
 
   /**
    * Delete one file. Deleting a topic file also removes index lines that link it.
    */
-  async delete(relativePath: string): Promise<DeleteResult> {
+  async delete(relativePath: string, signal?: AbortSignal): Promise<DeleteResult> {
     this.#assertFile(relativePath);
     return this.#run(async () => {
       const absolutePath = this.#absolute(relativePath);
@@ -831,29 +1194,36 @@ export class MemoryStore {
       await rm(absolutePath);
       let indexWarning: string | undefined;
       let indexed = false;
-      if (relativePath !== INDEX_FILE) {
+      if (!isIndexPath(relativePath)) {
         try {
-          indexed = await this.#unlinkIndex(relativePath);
+          indexed = await this.#unlinkIndex(relativePath, signal);
         } catch (error) {
           indexWarning = `deleted the file, but could not update MEMORY.md: ${(error as Error).message}`;
         }
       }
-      const budget = await this.#checkIndexBudget();
+      const budget = await this.#checkIndexBudget({
+        allowOverLimit: true,
+        ignoreReadError: !isIndexPath(relativePath)
+      });
       return { path: virtual(relativePath), changed: true, indexed, indexWarning, ...budget };
-    });
+    }, signal);
   }
 
   /**
    * Rename one file. Links in the index follow the file, and a title still
    * generated from the old file name follows the new one.
    */
-  async rename(oldPath: string, newPath: string): Promise<RenameResult> {
+  async rename(oldPath: string, newPath: string, signal?: AbortSignal): Promise<RenameResult> {
     this.#assertFile(oldPath);
     this.#assertFile(newPath);
-    if (oldPath === INDEX_FILE || newPath === INDEX_FILE) {
-      throw new MemoryError("MEMORY.md is the index and cannot be renamed; edit it in place", "MEMORY_INVALID_ARGUMENT");
+    if (isIndexPath(oldPath) || isIndexPath(newPath)) {
+      throw new MemoryError(
+        "MEMORY.md is the index and cannot be renamed; edit it in place",
+        "MEMORY_INVALID_ARGUMENT"
+      );
     }
     return this.#run(async () => {
+      const previousBudget = await this.#snapshotIndexBudget();
       const absoluteOld = this.#absolute(oldPath);
       const absoluteNew = this.#absolute(newPath);
       await this.#assertSafeAncestors(oldPath);
@@ -868,7 +1238,16 @@ export class MemoryStore {
       if (!oldInfo.isFile()) {
         throw new MemoryError(`${virtual(oldPath)} is not a file`, "MEMORY_NOT_A_FILE");
       }
-      if (await this.#lstat(absoluteNew)) {
+      const newInfo = await this.#lstat(absoluteNew);
+      const caseOnlyRename = oldPath !== newPath && oldPath.toLowerCase() === newPath.toLowerCase();
+      const sameUnderlyingFile =
+        newInfo !== undefined &&
+        caseOnlyRename &&
+        newInfo.isFile() &&
+        !newInfo.isSymbolicLink() &&
+        oldInfo.dev === newInfo.dev &&
+        oldInfo.ino === newInfo.ino;
+      if (newInfo !== undefined && !sameUnderlyingFile) {
         throw new MemoryError(`${virtual(newPath)} already exists`, "MEMORY_ALREADY_EXISTS");
       }
       const content = await this.#readText(oldPath, this.#readLimit(oldPath)).then(
@@ -876,25 +1255,44 @@ export class MemoryStore {
         () => undefined
       );
       await mkdir(dirname(absoluteNew), { recursive: true });
-      await renameFile(absoluteOld, absoluteNew);
+      if (sameUnderlyingFile) {
+        const tempPath = join(dirname(absoluteOld), `.${basename(absoluteOld)}.${randomUUID()}.tmp`);
+        await renameWithRetry(absoluteOld, tempPath, signal);
+        try {
+          await renameWithRetry(tempPath, absoluteNew, signal);
+        } catch (error) {
+          await renameWithRetry(tempPath, absoluteOld).catch(() => undefined);
+          throw error;
+        }
+      } else {
+        await renameWithRetry(absoluteOld, absoluteNew, signal);
+      }
       let indexWarning: string | undefined;
       let indexed = false;
       const previousFields = this.#indexFields(oldPath, content);
       const nextFields = this.#indexFields(newPath, content);
       try {
-        indexed = await this.#rewriteIndex(oldPath, (entry) => ({
-          ...entry,
-          target: newPath,
-          title:
-            entry.title === previousFields.title || entry.title === previousFields.legacyTitle
-              ? nextFields.title
-              : entry.title
-        }));
+        indexed = await this.#rewriteIndex(
+          oldPath,
+          (entry) => ({
+            ...entry,
+            target: newPath,
+            title:
+              entry.title === previousFields.title || entry.title === previousFields.legacyTitle
+                ? nextFields.title
+                : entry.title
+          }),
+          signal
+        );
       } catch (error) {
         indexWarning = `renamed the file, but could not update MEMORY.md: ${(error as Error).message}`;
       }
-      const frontmatterProblems = content === undefined ? [] : introducedProblems(newPath, content, content, oldPath);
-      const budget = await this.#checkIndexBudget();
+      const frontmatterProblems =
+        content === undefined ? [] : introducedProblems(newPath, content, content, oldPath);
+      const budget = await this.#checkIndexBudget({
+        previous: previousBudget,
+        ignoreReadError: true
+      });
       return {
         path: virtual(newPath),
         previousPath: virtual(oldPath),
@@ -904,21 +1302,24 @@ export class MemoryStore {
         ...budget,
         frontmatterProblems
       };
-    });
+    }, signal);
   }
 
   #indexFields(relativePath: string, text: string | undefined): IndexFields {
     const parsed = parseMemory(text ?? "");
     const title = parsed.name !== undefined && MEMORY_NAME.test(parsed.name) ? parsed.name : stem(relativePath);
     const firstLine = parsed.body
-      .split("\n")
+      .replace(/<!--[\s\S]*?-->/gu, "")
+      .split(/\r?\n/u)
       .map((line) => line.trim())
       .find((line) => line.length > 0 && !line.startsWith("<!--"));
-    const hook = (parsed.description ?? firstLine ?? "")
-      .replace(/^#+\s*/u, "")
-      .replace(/\s+/gu, " ")
-      .trim()
-      .slice(0, 110);
+    const hook = sliceSafe(
+      (parsed.description ?? firstLine ?? "")
+        .replace(/^#+\s*/u, "")
+        .replace(/\s+/gu, " ")
+        .trim(),
+      110
+    );
     return { title, hook, legacyTitle: parsed.name };
   }
 
@@ -942,9 +1343,10 @@ export class MemoryStore {
    */
   async #rewriteIndex(
     relativePath: string,
-    update: (entry: IndexEntry) => IndexEntry | null | undefined
+    update: (entry: IndexEntry) => IndexEntry | null | undefined,
+    signal?: AbortSignal
   ): Promise<boolean> {
-    const index = await this.index();
+    const index = await this.index(signal);
     if (!index.exists) return false;
     if (index.truncated) {
       throw new MemoryError(
@@ -970,9 +1372,12 @@ export class MemoryStore {
     if (!changed) return false;
     const content = lines.join("\n");
     if (byteLength(content) > MAX_INDEX_SOURCE_BYTES) {
-      throw new MemoryError("MEMORY.md is too large to rewrite; remove or merge entries before adding more", "MEMORY_INDEX_FULL");
+      throw new MemoryError(
+        "MEMORY.md is too large to rewrite; remove or merge entries before adding more",
+        "MEMORY_INDEX_FULL"
+      );
     }
-    await this.#atomicWrite(INDEX_FILE, content);
+    await this.#atomicWrite(INDEX_FILE, content, signal);
     return true;
   }
 
@@ -983,32 +1388,48 @@ export class MemoryStore {
    * was used as the title then; it is recognized as the legacy generated title
    * and normalized to the current fallback.
    */
-  async #syncIndex(relativePath: string, before: string, after: string): Promise<IndexStatus> {
-    if (relativePath === INDEX_FILE) return {};
+  async #syncIndex(
+    relativePath: string,
+    before: string,
+    after: string,
+    signal?: AbortSignal
+  ): Promise<IndexStatus> {
+    if (isIndexPath(relativePath)) return {};
     const previous = this.#indexFields(relativePath, before);
     const current = this.#indexFields(relativePath, after);
     const legacyStale =
       previous.legacyTitle !== undefined && previous.legacyTitle !== previous.title;
     if (previous.title === current.title && previous.hook === current.hook && !legacyStale) return {};
     try {
-      const indexed = await this.#rewriteIndex(relativePath, (entry) => {
-        const hook = entry.rest.startsWith(" — ") ? entry.rest.slice(3) : entry.rest.length === 0 ? "" : undefined;
-        if (hook === undefined) return undefined;
-        const title =
-          entry.title === previous.title || entry.title === previous.legacyTitle
-            ? current.title
-            : entry.title;
-        const nextHook = hook === previous.hook ? current.hook : hook;
-        return { ...entry, title, rest: nextHook.length > 0 ? ` — ${nextHook}` : "" };
-      });
+      const indexed = await this.#rewriteIndex(
+        relativePath,
+        (entry) => {
+          const hook = entry.rest.startsWith(" — ") ? entry.rest.slice(3) : entry.rest.length === 0 ? "" : undefined;
+          if (hook === undefined) return undefined;
+          const title =
+            entry.title === previous.title || entry.title === previous.legacyTitle
+              ? current.title
+              : entry.title;
+          const nextHook = hook === previous.hook ? current.hook : hook;
+          return { ...entry, title, rest: nextHook.length > 0 ? ` — ${nextHook}` : "" };
+        },
+        signal
+      );
       return { indexed };
     } catch (error) {
-      return { indexed: false, indexWarning: `edited the file, but could not update MEMORY.md: ${(error as Error).message}` };
+      return {
+        indexed: false,
+        indexWarning: `edited the file, but could not update MEMORY.md: ${(error as Error).message}`
+      };
     }
   }
 
-  async #linkIndex(relativePath: string, text: string): Promise<{ updated: boolean }> {
-    const index = await this.index();
+  async #linkIndex(
+    relativePath: string,
+    text: string,
+    signal?: AbortSignal
+  ): Promise<{ updated: boolean }> {
+    const index = await this.index(signal);
     if (index.exists && index.truncated) {
       throw new MemoryError(
         `${INDEX_FILE} is too large to rewrite; rewrite the index before adding more entries`,
@@ -1027,19 +1448,22 @@ export class MemoryStore {
       next = `${INDEX_HEADER.replace(/\n*$/u, "")}\n\n${entry}\n`;
     } else {
       const content = index.content.replace(/[ \t]+$/u, "");
-      const eol = content.endsWith("\r\n") ? "\r\n" : content.endsWith("\r") ? "\r" : "\n";
+      const eol = content.includes("\r\n") ? "\r\n" : content.includes("\r") ? "\r" : "\n";
       const separator =
         content.length === 0 || content.endsWith("\n") || content.endsWith("\r") ? "" : eol;
       next = `${content}${separator}${entry}${eol}`;
     }
     if (byteLength(next) > MAX_INDEX_SOURCE_BYTES) {
-      throw new MemoryError("MEMORY.md is too large to rewrite; remove or merge entries before adding more", "MEMORY_INDEX_FULL");
+      throw new MemoryError(
+        "MEMORY.md is too large to rewrite; remove or merge entries before adding more",
+        "MEMORY_INDEX_FULL"
+      );
     }
-    await this.#atomicWrite(INDEX_FILE, next);
+    await this.#atomicWrite(INDEX_FILE, next, signal);
     return { updated: true };
   }
 
-  async #unlinkIndex(relativePath: string): Promise<boolean> {
-    return this.#rewriteIndex(relativePath, () => null);
+  async #unlinkIndex(relativePath: string, signal?: AbortSignal): Promise<boolean> {
+    return this.#rewriteIndex(relativePath, () => null, signal);
   }
 }

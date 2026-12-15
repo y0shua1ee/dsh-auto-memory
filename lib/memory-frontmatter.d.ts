@@ -1,5 +1,5 @@
 /**
- * Parse the frontmatter of one memory file, in the shape Claude Code uses:
+ * Parse the frontmatter of one DSH auto-memory file:
  *
  * ```markdown
  * ---
@@ -7,14 +7,15 @@
  * description: The user wants pnpm, never npm, in this repo
  * metadata:
  *   type: feedback
+ *   modified: 2026-01-02T03:04:05.000Z
  * ---
  * ```
  *
- * Only flat `key: value` scalars and the one-level `metadata:` block are read;
- * a top-level `type` (and `modified`) is accepted as a fallback. Anything
+ * Only flat top-level `key: value` scalars and direct children of the
+ * `metadata:` block (`metadata.type`, `metadata.modified`) are read. Anything
  * unparsable yields no fields, so a malformed file still loads as plain text.
  */
-/** Memory types, mirroring Claude Code's memory taxonomy. */
+/** Memory taxonomy supported by DSH auto-memory. */
 export declare const MEMORY_TYPES: readonly ["user", "feedback", "project", "reference"];
 export type MemoryType = (typeof MEMORY_TYPES)[number];
 /** Memory names share DSH's skill-name shape so `[[name]]` maps to `name.md`. */
@@ -49,12 +50,12 @@ export declare function memoryFrontmatterIssues(parsed: ParsedMemory, fileStem?:
  */
 export declare function memoryFrontmatterProblems(parsed: ParsedMemory, fileStem?: string, filePath?: string): string[];
 /**
- * Record the write time in a `modified` frontmatter field.
+ * Record the write time in the `metadata.modified` frontmatter field.
  *
- * Claude Code records an ISO 8601 timestamp when it writes a memory file that
- * begins with YAML frontmatter. A file without frontmatter is left untouched;
- * an existing top-level or `metadata.modified` value is replaced in place, and
- * a `metadata.modified` value is added only when a `metadata:` block exists.
- * Line endings and every other line are preserved.
+ * A file without frontmatter is left untouched. An existing `metadata.modified`
+ * entry is updated in place (preserving indentation); if `metadata:` exists
+ * without `modified`, `modified` is inserted using the block's child indent;
+ * if frontmatter has no `metadata:` block, a new `metadata:` block with
+ * `modified` is appended. Line endings, BOM, and every other line are preserved.
  */
 export declare function touchModified(content: string, now?: Date): string;

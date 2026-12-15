@@ -21,6 +21,13 @@ export interface RuleIndexOptions {
 export interface CollectInput {
     cwd: string;
     projectRoot: string;
+    touchedPaths?: Iterable<string>;
+    signal?: AbortSignal;
+}
+export interface CollectOptions {
+    touchedPaths?: Iterable<string>;
+    cwd?: string;
+    signal?: AbortSignal;
 }
 export interface CollectResult {
     rules: Rule[];
@@ -40,6 +47,16 @@ export interface RenderedRules {
     rules: RenderableRule[];
 }
 /**
+ * Return `true` when `target` points to a network filesystem path that must be
+ * blocked before any `lstat`/`stat`/`realpath`/`readFile` call to avoid
+ * network I/O or Windows NTLM credential leakage.
+ *
+ * Blocks UNC paths (`\\server\share`, `//server/share`, `\\?\UNC\...`) except
+ * local WSL shares (`\\wsl$\...` and `\\wsl.localhost\...`), as well as POSIX
+ * automount roots (`/net/...` and `/Network/...`).
+ */
+export declare function isBlockedNetworkPath(target: string): boolean;
+/**
  * Return the POSIX relative path from `root` to `target` when `target` is
  * inside `root` (and not `root` itself), or `undefined` when it escapes.
  */
@@ -47,16 +64,18 @@ export declare function relativeInsideRoot(root: string, target: string): string
 /**
  * Whether `rule` applies given the session's touched file paths.
  *
- * Unconditional rules (no `matchers`) always apply. Scoped user rules match
- * against `cwd`; scoped project rules match against `ruleRoot`.
+ * - Rules with explicit empty `paths: []` never match.
+ * - Unconditional rules (`paths === undefined` and empty `matchers`) always apply.
+ * - Scoped user rules match against `cwd`; scoped project rules match against `ruleRoot`.
  */
-export declare function ruleMatchesTouched(rule: Pick<Rule, "scope" | "matchers">, touched: Iterable<string>, cwd: string, ruleRoot: string): boolean;
+export declare function ruleMatchesTouched(rule: Pick<Rule, "scope" | "matchers"> & Partial<Pick<Rule, "paths">>, touched: Iterable<string>, cwd: string, ruleRoot: string): boolean;
 /**
  * Discover and cache rule files from user and project roots.
  *
  * Files are re-stat'ed on every collection; content is read again only when
- * size or mtime changes. Symlinks are followed, which is required for the
- * Home Manager-managed rules under `~/.claude/rules/`.
+ * `mtimeMs`, `ctimeMs`, `size`, or `ino` changes. Local symlinks are followed
+ * (for example, symlink-managed user rules under `~/.dsh/rules/`), while
+ * network symlink targets and symlink cycles are blocked safely.
  */
 export declare class RuleIndex {
     #private;
@@ -68,7 +87,15 @@ export declare class RuleIndex {
     constructor({ userRuleDirs, projectRuleDirs, maxRuleBytes, maxRules, maxRulesBytes }: RuleIndexOptions);
     /**
      * Collect the rules visible to one session.
+     *
+     * Accepts either `{ cwd, projectRoot, touchedPaths?, signal? }` or
+     * `(projectRoot, { touchedPaths?, cwd?, signal? })`.
+     *
+     * When `touchedPaths` is provided, rules are filtered with
+     * `ruleMatchesTouched` BEFORE applying `maxRules` and `maxRulesBytes` so
+     * unmatched conditional rules cannot crowd out unconditional or matched rules.
      */
-    collect({ cwd, projectRoot }: CollectInput): Promise<CollectResult>;
+    collect(input: CollectInput): Promise<CollectResult>;
+    collect(projectRoot: string, options?: CollectOptions): Promise<CollectResult>;
 }
 export declare function renderRules(rules: RenderableRule[], maxBytes: number, warnings?: string[]): RenderedRules | undefined;

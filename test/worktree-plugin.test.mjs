@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectKey } from "../lib/paths.js";
@@ -43,22 +43,26 @@ function fakeAgent(cwd) {
   };
 }
 
-test("worktree sessions share memory but keep project rules anchored to the worktree", { skip: !FRAMEWORK_AVAILABLE }, async () => {
+test("worktree sessions share memory, ignore .claude/rules by default, and inject worktree .dsh/rules immediately post-tool", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
   const plugin = await import("../lib/index.js");
   const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
 
-  const base = await mkdtemp(join(tmpdir(), "dsh-auto-memory-worktree-plugin-"));
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-worktree-plugin-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
   const repo = join(base, "repo");
   const worktree = join(repo, "wt");
   const cwd = join(worktree, "src");
   await mkdir(join(repo, ".git", "worktrees", "wt"), { recursive: true });
   await mkdir(cwd, { recursive: true });
   await writeFile(join(worktree, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "wt")}\n`);
-  await mkdir(join(worktree, ".claude", "rules"), { recursive: true });
+  await mkdir(join(worktree, ".dsh", "rules"), { recursive: true });
   await writeFile(
-    join(worktree, ".claude", "rules", "ts.md"),
-    "---\npaths:\n  - \"src/**/*.ts\"\n---\n# TypeScript\n\nUse strict types.\n"
+    join(worktree, ".dsh", "rules", "ts.md"),
+    '---\npaths:\n  - "src/**/*.ts"\n---\n# TypeScript\n\nUse strict types.\n'
   );
+  // Legacy .claude/rules in the worktree must NOT be loaded with default projectRuleDirs.
+  await mkdir(join(worktree, ".claude", "rules"), { recursive: true });
+  await writeFile(join(worktree, ".claude", "rules", "ignored.md"), "SHOULD_NOT_LOAD_LEGACY.\n");
 
   const memoryRoot = join(base, "memory");
   const memoryDir = join(memoryRoot, projectKey(repo));
@@ -93,7 +97,6 @@ test("worktree sessions share memory but keep project rules anchored to the work
   plugin.apply(ctx, {
     root: memoryRoot,
     userRuleDirs: [],
-    projectRuleDirs: [".claude/rules"],
     guidance: false
   });
 
@@ -106,6 +109,11 @@ test("worktree sessions share memory but keep project rules anchored to the work
   assert.equal(first.messages.filter((message) => message.source.kind === "auto-memory").length, 1);
   assert.equal(first.messages.filter((message) => message.source.kind === "auto-rules").length, 0);
 
+  // Commit step 1 messages to surface so step 2 continuation has realistic state.
+  const events = first.messages.map((data) => ({ type: "user/message", data }));
+  agent.session.surface.nodes = events.map((_, idx) => idx);
+  agent.session.eventAt = (seq) => events[seq];
+
   for (const handler of handlers.get("tools/result") ?? []) {
     handler(
       { name: "read", arguments: { file_path: "src/a.ts" }, agent, signal: new AbortController().signal },
@@ -113,11 +121,13 @@ test("worktree sessions share memory but keep project rules anchored to the work
     );
   }
 
+  // Post-tool continuation step (step: 2, messages: [], decision.messages: []) injects immediately.
   const second = await runPreStep(
-    { agent, messages: first.messages, step: 2, signal: new AbortController().signal },
-    async () => ({ kind: "enter", messages: [...first.messages, user] })
+    { agent, messages: [], step: 2, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [] })
   );
   const rules = second.messages.filter((message) => message.source.kind === "auto-rules");
   assert.equal(rules.length, 1);
   assert.match(rules[0].content[0].text, /Use strict types/);
+  assert.doesNotMatch(rules[0].content[0].text, /SHOULD_NOT_LOAD_LEGACY/);
 });

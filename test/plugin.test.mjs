@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectKey } from "../lib/paths.js";
@@ -44,12 +44,13 @@ function fakeAgent(cwd, overrides = {}) {
   };
 }
 
-test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAMEWORK_AVAILABLE }, async () => {
+test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
   const plugin = await import("../lib/index.js");
   const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
   const { MemoryStore } = await import("../lib/store.js");
 
-  const base = await mkdtemp(join(tmpdir(), "dsh-auto-memory-plugin-"));
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-plugin-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
   const projectRoot = join(base, "repo");
   const cwd = join(projectRoot, "src");
   await mkdir(join(projectRoot, ".git"), { recursive: true });
@@ -120,8 +121,10 @@ test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAME
   assert.equal(sections.length, 1);
   assert.equal(sections[0].name, "tool:memory");
   assert.match(sections[0].text, /Persistent project memory/);
+  assert.doesNotMatch(sections[0].text, /claude/i);
   assert.equal(tools.length, 1);
   assert.equal(tools[0].name, "memory");
+  assert.match(tools[0].description, /memory/);
 
   const agent = fakeAgent(cwd);
   const user = createUserMessage({ content: [{ type: "text", text: "hello" }], source: { kind: "user" } });
@@ -192,8 +195,8 @@ test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAME
     maxIndexBytes: 25_600,
     maxFiles: 200
   });
-  // The plugin's own store instance is cached per project root; this separate
-  // instance only checks the on-disk effect of the tool below.
+  // The plugin's own store instance is cached per normalized memory dir; this
+  // separate instance only checks the on-disk effect of the tool below.
   assert.equal((await store.index()).exists, true);
 
   const exec = { agent, signal: new AbortController().signal };
@@ -288,4 +291,92 @@ test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAME
     async () => ({ kind: "enter", messages: [user] })
   );
   assert.equal(subInjected.messages.filter((message) => message.source.kind === "auto-memory").length, 1);
+});
+
+test("plugin caches MemoryStore by normalized dir, reflects disabled inject, and wraps ErrnoException while preserving AbortError", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
+  const plugin = await import("../lib/index.js");
+  const { HarnessError } = await import("@deepseek-ai/dsh-llm");
+
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-index-edge-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  // Two distinct project roots whose projectKey() collides to the same memory directory.
+  const projA = join(base, "a", "b-c");
+  const projB = join(base, "a-b", "c");
+  await mkdir(join(projA, ".git"), { recursive: true });
+  await mkdir(join(projB, ".git"), { recursive: true });
+  assert.equal(projectKey(projA), projectKey(projB));
+
+  const memoryRoot = join(base, "memory");
+  const sections = [];
+  const tools = [];
+  let injectErrno = null;
+
+  const ctx = {
+    systemPrompt: {
+      section(section) {
+        sections.push(section);
+      },
+      getSectionOrder() {
+        return 2400;
+      }
+    },
+    tools: {
+      register(tool) {
+        tools.push(tool);
+      }
+    },
+    on() {},
+    workingDirectory: {
+      async ensure(agent) {
+        if (injectErrno !== null) throw injectErrno;
+        return agent.session.header.cwd;
+      }
+    },
+    logger: { warn() {} }
+  };
+
+  plugin.apply(ctx, { root: memoryRoot, inject: false, rules: false });
+  assert.match(sections[0].text, /Automatic index injection is disabled/);
+  assert.match(tools[0].description, /automatic session injection is disabled/);
+
+  // Concurrent writes through both colliding project roots share one MemoryStore & queue.
+  const agentA = fakeAgent(projA);
+  const agentB = fakeAgent(projB);
+  await Promise.all([
+    tools[0].execute(
+      { command: "create", path: "/memories/from-a.md", file_text: "# A\n\nFrom A.\n" },
+      { agent: agentA, signal: new AbortController().signal }
+    ),
+    tools[0].execute(
+      { command: "create", path: "/memories/from-b.md", file_text: "# B\n\nFrom B.\n" },
+      { agent: agentB, signal: new AbortController().signal }
+    )
+  ]);
+
+  const indexText = await readFile(join(memoryRoot, projectKey(projA), "MEMORY.md"), "utf8");
+  assert.match(indexText, /\(from-a\.md\)/);
+  assert.match(indexText, /\(from-b\.md\)/);
+
+  // AbortError must pass through unchanged (not wrapped as MEMORY_FS_*).
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(
+    tools[0].execute({ command: "view", path: "/memories" }, { agent: agentA, signal: aborted.signal }),
+    (error) => !(error instanceof HarnessError) && error.name === "AbortError"
+  );
+
+  // System ErrnoException is wrapped into HarnessError with MEMORY_FS_<CODE>.
+  const fsErr = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  injectErrno = fsErr;
+  await assert.rejects(
+    tools[0].execute(
+      { command: "view", path: "/memories" },
+      { agent: agentA, signal: new AbortController().signal }
+    ),
+    (error) =>
+      error instanceof HarnessError &&
+      error.code === "MEMORY_FS_EACCES" &&
+      error.cause === fsErr
+  );
 });

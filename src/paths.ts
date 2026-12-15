@@ -1,24 +1,62 @@
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, posix, resolve, win32 } from "node:path";
+
+const MAX_PROJECT_KEY_BODY = 251;
+const PROJECT_KEY_HASH_LENGTH = 8;
+
+function normalizeDriveLetter(target: string): string {
+  return target.replace(/^([a-z]):/u, (_, drive: string) => `${drive.toUpperCase()}:`);
+}
+
+function canonicalizePath(target: string): string {
+  const resolved = resolve(target);
+  let canonical = resolved;
+  try {
+    canonical =
+      typeof realpathSync.native === "function" ? realpathSync.native(resolved) : realpathSync(resolved);
+  } catch {
+    try {
+      canonical = realpathSync(resolved);
+    } catch {
+      canonical = resolved;
+    }
+  }
+  return process.platform === "win32" ? normalizeDriveLetter(canonical) : canonical;
+}
+
+/**
+ * Normalize a filesystem path for use as an in-memory map key or equality check.
+ * Resolves the path and lowercases it on case-insensitive Windows (`win32`).
+ */
+export function normalizePathKey(target: string): string {
+  const resolved = resolve(target);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
 /**
  * Encode one project directory the same way DSH names its session project
  * directories: separator and drive runs collapse to a single `-`, unsafe code
  * units use `~XXXX`, and the result is wrapped in `--…--`.
  *
- * Keeping this identical to `@deepseek-ai/dsh-session-persistence-jsonl` means
- * memory folders sit next to the session folders they belong to when the user
- * browses `~/.dsh`.
+ * Short paths stay identical to `@deepseek-ai/dsh-session-persistence-jsonl` so
+ * memory folders sit next to the session folders they belong to under `~/.dsh`.
+ * Paths whose encoded body exceeds 251 characters append a deterministic short
+ * SHA-256 suffix so long or CJK paths never silently collide.
  */
 export function projectKey(cwd: string): string {
   if (typeof cwd !== "string" || cwd.length === 0) {
     throw new TypeError("auto-memory: cannot encode an empty project path");
   }
+  const stripped = cwd.replace(/[/\\]+$/u, "");
+  const normalized = stripped.length > 0 ? stripped : "/";
+
   let readable = "";
   let separatorRun = false;
-  for (let index = 0; index < cwd.length; index += 1) {
-    const code = cwd.charCodeAt(index);
+  for (let index = 0; index < normalized.length; index += 1) {
+    const code = normalized.charCodeAt(index);
     const character = String.fromCharCode(code);
     if (character === "/" || character === "\\" || character === ":") {
       if (!separatorRun) readable += "-";
@@ -31,14 +69,55 @@ export function projectKey(cwd: string): string {
       separatorRun = false;
     }
   }
-  return `--${(readable.replace(/^-+/, "") || "root").slice(0, 251)}--`;
+  const body = readable.replace(/^-+/, "") || "root";
+  if (body.length <= MAX_PROJECT_KEY_BODY) {
+    return `--${body}--`;
+  }
+  const digest = createHash("sha256")
+    .update(normalized)
+    .digest("hex")
+    .slice(0, PROJECT_KEY_HASH_LENGTH);
+  const prefixBudget = MAX_PROJECT_KEY_BODY - PROJECT_KEY_HASH_LENGTH - 1;
+  const prefix = body
+    .slice(0, prefixBudget)
+    .replace(/~[0-9A-F]{0,3}$/u, "")
+    .replace(/-+$/u, "");
+  return `--${prefix}-${digest}--`;
+}
+
+/**
+ * Extract the main repository checkout path from a `.git` file's `gitdir:`
+ * target when it points at `<main>/.git/worktrees/<name>`.
+ *
+ * Submodules point under `.git/modules/` and return `undefined`.
+ */
+export function resolveWorktreeGitdir(
+  candidate: string,
+  gitFileText: string,
+  platform: NodeJS.Platform = process.platform
+): string | undefined {
+  const match = /^gitdir:\s*(.+?)\s*$/mu.exec(gitFileText);
+  if (match === null) return undefined;
+  const pathApi = platform === "win32" ? win32 : posix;
+  const rawTarget = platform === "win32" ? match[1] : match[1].replaceAll("\\", "/");
+  const gitdir = pathApi.resolve(candidate, rawTarget);
+  const normalized = gitdir.replaceAll("\\", "/");
+  const worktree = /(?:^|\/)\.git\/worktrees\/[^/]+\/?$/u.exec(normalized);
+  if (worktree === null || !normalized.endsWith(worktree[0])) return undefined;
+  let rawRoot = normalized.slice(0, normalized.length - worktree[0].length);
+  if (rawRoot.length === 0) return undefined;
+  if (/^[A-Za-z]:$/u.test(rawRoot)) {
+    rawRoot = `${rawRoot}/`;
+  }
+  const resolved = pathApi.resolve(rawRoot);
+  return platform === "win32" ? normalizeDriveLetter(resolved) : resolved;
 }
 
 /**
  * Map a linked git worktree to the repository it shares with its main checkout.
  *
  * A linked worktree stores a `.git` file whose `gitdir:` points at
- * `<main>/.git/worktrees/<name>`. Claude Code keys auto memory by repository,
+ * `<main>/.git/worktrees/<name>`. DSH auto-memory keys memory by repository,
  * so the main checkout directory is the project root. Submodules store a
  * `gitdir:` under `.git/modules/` and stay separate.
  */
@@ -58,27 +137,22 @@ async function resolveWorktreeRoot(candidate: string, signal?: AbortSignal): Pro
     return candidate;
   }
   signal?.throwIfAborted();
-  const match = /^gitdir:\s*(.+?)\s*$/mu.exec(text);
-  if (match === null) return candidate;
-  const gitdir = resolve(candidate, match[1].replaceAll("\\", "/"));
-  const worktree = /(?:^|\/)\.git\/worktrees\/[^/]+\/?$/u.exec(gitdir);
-  if (worktree === null || !gitdir.endsWith(worktree[0])) return candidate;
-  const root = gitdir.slice(0, gitdir.length - worktree[0].length);
-  if (root.length === 0) return candidate;
+  const root = resolveWorktreeGitdir(candidate, text);
+  if (root === undefined) return candidate;
   try {
     const rootInfo = await stat(root);
     if (!rootInfo.isDirectory()) return candidate;
   } catch {
     return candidate;
   }
-  return root;
+  return canonicalizePath(root);
 }
 
 /** The memory key root and the directory project rules are anchored to. */
 export interface ProjectLocation {
   /** Shared memory key: the main checkout for linked worktrees. */
   projectRoot: string;
-  /** Directory that owns `.claude/rules` / `.dsh/rules` for this session. */
+  /** Directory that owns `.dsh/rules` for this session. */
   ruleRoot: string;
 }
 
@@ -95,27 +169,37 @@ export async function findProjectLocation(
   markers: string[],
   signal?: AbortSignal
 ): Promise<ProjectLocation> {
-  const start = resolve(cwd);
+  const start = canonicalizePath(cwd);
   if (!Array.isArray(markers) || markers.length === 0) {
     return { projectRoot: start, ruleRoot: start };
   }
+  const checkGitWorktree = markers.includes(".git");
   let current = start;
   for (;;) {
     signal?.throwIfAborted();
+    let matched = false;
     for (const marker of markers) {
+      signal?.throwIfAborted();
+      let found = false;
       try {
         const info = await stat(join(current, marker));
-        signal?.throwIfAborted();
-        if (info !== undefined) {
-          return {
-            projectRoot: marker === ".git" ? await resolveWorktreeRoot(current, signal) : current,
-            ruleRoot: current
-          };
-        }
+        found = info !== undefined;
       } catch {
         // A permission error on one marker must not hide another marker or a
         // parent project; keep walking.
       }
+      signal?.throwIfAborted();
+      if (found) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) {
+      const ruleRoot = canonicalizePath(current);
+      const projectRoot = checkGitWorktree
+        ? await resolveWorktreeRoot(ruleRoot, signal)
+        : ruleRoot;
+      return { projectRoot, ruleRoot };
     }
     const parent = dirname(current);
     if (parent === current) return { projectRoot: start, ruleRoot: start };
@@ -136,14 +220,50 @@ export async function findProjectRoot(
 }
 
 /**
+ * Abbreviate a path below `homeDir` for model-facing prompts using consistent
+ * POSIX `/` separators.
+ */
+export function formatDisplayPath(
+  target: string,
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  if (target.length === 0) return target;
+  const toPosix = (value: string): string => (platform === "win32" ? value.replaceAll("\\", "/") : value);
+  if (homeDir.trim().length === 0) return toPosix(target);
+
+  const pathApi = platform === "win32" ? win32 : posix;
+  if (!pathApi.isAbsolute(target)) return toPosix(target);
+
+  const resolvedHome = pathApi.resolve(homeDir);
+  const homeRoot = pathApi.parse(resolvedHome).root;
+  const home =
+    resolvedHome.length > homeRoot.length ? resolvedHome.replace(/[/\\]+$/u, "") : resolvedHome;
+
+  const resolvedTarget = pathApi.resolve(target);
+  const targetRoot = pathApi.parse(resolvedTarget).root;
+  const normalizedTarget =
+    resolvedTarget.length > targetRoot.length
+      ? resolvedTarget.replace(/[/\\]+$/u, "")
+      : resolvedTarget;
+
+  const homeCmp = platform === "win32" ? home.toLowerCase() : home;
+  const targetCmp = platform === "win32" ? normalizedTarget.toLowerCase() : normalizedTarget;
+
+  if (targetCmp === homeCmp) return "~";
+  const prefix = homeCmp.endsWith(pathApi.sep) ? homeCmp : `${homeCmp}${pathApi.sep}`;
+  if (targetCmp.startsWith(prefix)) {
+    const rest = normalizedTarget.slice(prefix.length);
+    return `~/${rest.replaceAll("\\", "/")}`;
+  }
+  return toPosix(normalizedTarget);
+}
+
+/**
  * Abbreviate a path below the OS home for model-facing prompts.
  */
 export function displayPath(path: string): string {
-  const home = homedir().replace(/\/+$/, "");
-  if (home.length === 0) return path;
-  if (path === home) return "~";
-  if (path.startsWith(`${home}${sep}`)) return `~${path.slice(home.length)}`;
-  return path;
+  return formatDisplayPath(path, homedir(), process.platform);
 }
 
 /**

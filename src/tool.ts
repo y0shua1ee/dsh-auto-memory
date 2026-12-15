@@ -21,6 +21,12 @@ export interface MemoryProject {
 
 export type ProjectFor = (agent: Agent, signal?: AbortSignal) => Promise<MemoryProject>;
 
+export interface MemoryToolConfig {
+  projectFor: ProjectFor;
+  inject?: boolean;
+  memoryRootLabel?: string;
+}
+
 const MEMORY_PARAMETERS = {
   command: {
     type: "string",
@@ -156,12 +162,26 @@ function budgetNote(warning: string | undefined): string[] {
   return warning !== undefined && warning.length > 0 ? [warning] : [];
 }
 
+function formatNumberedContent(content: string): string {
+  if (content.length === 0) return "";
+  const trimmed = content.endsWith("\r\n")
+    ? content.slice(0, -2)
+    : content.endsWith("\n")
+      ? content.slice(0, -1)
+      : content;
+  return trimmed
+    .split(/\r?\n/u)
+    .map((line, index) => `${String(index + 1).padStart(4, " ")}: ${line}`)
+    .join("\n");
+}
+
 async function viewToolOutput(
   store: MemoryStore,
   relativePath: string,
-  numbered: boolean
+  numbered: boolean,
+  signal?: AbortSignal
 ): Promise<MemoryToolResult> {
-  const result: ViewResult = await store.view(relativePath);
+  const result: ViewResult = await store.view(relativePath, signal);
   if (result.kind === "directory") {
     return {
       ok: true,
@@ -170,12 +190,7 @@ async function viewToolOutput(
       entries: result.entries
     };
   }
-  const output = numbered
-    ? result.content
-        .split("\n")
-        .map((line, index) => `${String(index + 1).padStart(4, " ")}: ${line}`)
-        .join("\n")
-    : result.content;
+  const output = numbered ? formatNumberedContent(result.content) : result.content;
   return {
     ok: true,
     output,
@@ -192,12 +207,19 @@ async function viewToolOutput(
  * free of `defineTool` imports lets the command semantics be tested without a
  * running harness.
  */
-export function buildMemoryToolOptions({ projectFor }: { projectFor: ProjectFor }): MemoryToolOptions {
+export function buildMemoryToolOptions({
+  projectFor,
+  inject = true,
+  memoryRootLabel = "~/.dsh/auto-memory"
+}: MemoryToolConfig): MemoryToolOptions {
+  const indexBehavior = inject
+    ? "is the index loaded into future sessions"
+    : "is the index (automatic session injection is disabled; read it with memory view when needed)";
   return {
     name: "memory",
     description:
-      "Read and maintain this project's persistent memory, stored outside the repository under ~/.dsh/auto-memory. " +
-      "Paths are virtual: /memories is the directory and /memories/MEMORY.md is the index loaded into future sessions. " +
+      `Read and maintain this project's persistent memory, stored outside the repository under ${memoryRootLabel}. ` +
+      `Paths are virtual: /memories is the directory and /memories/MEMORY.md ${indexBehavior}. ` +
       "Use view to list or read, create for a new .md file, str_replace to change exactly one occurrence, insert to add lines, delete to remove a file, and rename to move one. " +
       "Each memory file holds one fact, is named <name>.md, and starts with frontmatter: name, description, and metadata.type (user, feedback, project, or reference). " +
       "Save durable preferences, corrections, decisions, constraints, and pitfalls; never save secrets or transient task state.",
@@ -215,24 +237,27 @@ export function buildMemoryToolOptions({ projectFor }: { projectFor: ProjectFor 
       rawInput: typeof args.path === "string" ? args.path : VIRTUAL_ROOT
     }),
     execute: async (args: MemoryToolArgs, exec: ToolRunContext): Promise<MemoryToolResult> => {
+      exec.signal?.throwIfAborted();
       const agent = exec.agent;
       if (agent === undefined) {
         throw new MemoryError("memory requires a calling agent", "MEMORY_NO_AGENT");
       }
       const project = await projectFor(agent, exec.signal);
+      exec.signal?.throwIfAborted();
       const store = project.store;
       const command = args.command;
       if (command === "view") {
         return viewToolOutput(
           store,
           MemoryStore.parseVirtualPath(args.path === undefined ? VIRTUAL_ROOT : args.path),
-          args.numbered === true
+          args.numbered === true,
+          exec.signal
         );
       }
       const relativePath = MemoryStore.parseVirtualPath(requireString(args.path, "path"));
       if (command === "create") {
         const fileText = args.file_text === undefined ? "" : requireString(args.file_text, "file_text");
-        const result = await store.create(relativePath, fileText);
+        const result = await store.create(relativePath, fileText, exec.signal);
         const output = [
           `Created ${result.path} (${formatBytes(result.bytes)}, ${result.lines} lines).`,
           result.indexWarning ??
@@ -247,7 +272,7 @@ export function buildMemoryToolOptions({ projectFor }: { projectFor: ProjectFor 
       if (command === "str_replace") {
         const oldStr = requireString(args.old_str, "old_str");
         const newStr = args.new_str === undefined ? "" : requireString(args.new_str, "new_str");
-        const result = await store.strReplace(relativePath, oldStr, newStr);
+        const result = await store.strReplace(relativePath, oldStr, newStr, exec.signal);
         return {
           ok: true,
           output: [
@@ -265,7 +290,7 @@ export function buildMemoryToolOptions({ projectFor }: { projectFor: ProjectFor 
       if (command === "insert") {
         const insertText = requireString(args.insert_text, "insert_text");
         // The store owns insert_line validation (safe, non-negative integer).
-        const result = await store.insert(relativePath, args.insert_line, insertText);
+        const result = await store.insert(relativePath, args.insert_line, insertText, exec.signal);
         return {
           ok: true,
           output: [
@@ -281,7 +306,7 @@ export function buildMemoryToolOptions({ projectFor }: { projectFor: ProjectFor 
         };
       }
       if (command === "delete") {
-        const result = await store.delete(relativePath);
+        const result = await store.delete(relativePath, exec.signal);
         const output = [
           `Deleted ${result.path}.`,
           result.indexWarning ?? (result.indexed ? "Removed its MEMORY.md index line." : "No MEMORY.md index line referenced it."),
@@ -291,7 +316,7 @@ export function buildMemoryToolOptions({ projectFor }: { projectFor: ProjectFor 
       }
       if (command === "rename") {
         const newPath = requireString(args.new_path, "new_path");
-        const result = await store.rename(relativePath, MemoryStore.parseVirtualPath(newPath));
+        const result = await store.rename(relativePath, MemoryStore.parseVirtualPath(newPath), exec.signal);
         const output = [
           `Renamed ${result.previousPath} to ${result.path}.`,
           result.indexWarning ?? (result.indexed ? "Updated its MEMORY.md link." : "No MEMORY.md link referenced it."),

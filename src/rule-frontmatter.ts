@@ -1,112 +1,571 @@
 /**
- * Parse the rule-file frontmatter used by Claude Code's `.claude/rules/`
- * format. Only `paths` is meaningful here; every other field is ignored.
+ * Parse frontmatter for DSH rule files under `.dsh/rules/` and `~/.dsh/rules/`.
  *
- * A file whose frontmatter cannot be read as a `paths` list is loaded
- * unconditionally, matching Claude Code's behavior for malformed YAML.
+ * Only `paths` is meaningful here; every other frontmatter field is ignored.
+ *
+ * Semantics of `ParsedRule.paths`:
+ * - `paths: undefined` — omitted, null, or malformed YAML frontmatter; the rule
+ *   loads unconditionally.
+ * - `paths: []` — explicit empty array (`paths: []`); the rule is conditional
+ *   and matches no files.
+ * - `paths: [...]` — conditional rule matching files that satisfy any glob.
  */
 
-const DELIMITER = "---";
+const DELIMITER_LINE = /^---[ \t]*$/u;
+const BLOCK_SCALAR_HEADER = /^[|>](?:[+-]\d*|\d+[+-]?)?(?:[ \t]+#.*)?$/u;
+const PATHS_HEADER = /^paths[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/u;
+const LIST_ITEM = /^-(?:[ \t]+(.*)|[ \t]*)$/u;
+const MAPPING_ENTRY = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^:#[\]{},\s][^:]*?)[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/u;
 
 export interface ParsedRule {
+  /**
+   * Optional glob patterns scoping the rule.
+   * - `undefined`: unconditional rule (no `paths` field, or malformed YAML fallback).
+   * - `[]`: explicit empty `paths: []` (conditional rule matching nothing).
+   * - non-empty array: conditional rule matching any listed pattern.
+   */
   paths?: string[];
   body: string;
 }
 
-function stripQuotes(value: string): string {
-  const trimmed = value.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
+function leadingSpaces(line: string): number {
+  let count = 0;
+  while (count < line.length && line[count] === " ") count += 1;
+  return count;
 }
 
-function isBalancedInline(value: string): boolean {
-  let quote: string | null = null;
-  let brackets = 0;
-  let braces = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index];
-    if (quote !== null) {
-      if (character === "\\") index += 1;
-      else if (character === quote) quote = null;
-      continue;
-    }
-    if (character === "\\") {
+function hasTabIndent(line: string): boolean {
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index];
+    if (ch === "\t") return true;
+    if (ch !== " ") return false;
+  }
+  return false;
+}
+
+function parseDoubleQuoted(text: string, start: number): { value: string; end: number } | undefined {
+  let value = "";
+  for (let index = start + 1; index < text.length; index += 1) {
+    const ch = text[index];
+    if (ch === "\\") {
+      const next = text[index + 1];
+      if (next === undefined) return undefined;
+      switch (next) {
+        case '"':
+          value += '"';
+          break;
+        case "\\":
+          value += "\\";
+          break;
+        case "/":
+          value += "/";
+          break;
+        case "n":
+          value += "\n";
+          break;
+        case "r":
+          value += "\r";
+          break;
+        case "t":
+          value += "\t";
+          break;
+        default:
+          value += `\\${next}`;
+          break;
+      }
       index += 1;
       continue;
     }
-    if (character === '"' || character === "'") {
-      quote = character;
-    } else if (character === "[") {
-      brackets += 1;
-    } else if (character === "]") {
-      brackets -= 1;
-      if (brackets < 0) return false;
-    } else if (character === "{") {
-      braces += 1;
-    } else if (character === "}") {
-      braces -= 1;
-      if (braces < 0) return false;
+    if (ch === '"') {
+      return { value, end: index + 1 };
     }
+    value += ch;
   }
-  return quote === null && brackets === 0 && braces === 0;
+  return undefined;
 }
 
-function splitInlineList(value: string): string[] {
-  let body = value.trim();
-  if (body.startsWith("[") && body.endsWith("]")) body = body.slice(1, -1);
-  const entries: string[] = [];
-  let current = "";
-  let quote: string | null = null;
-  let brackets = 0;
-  let braces = 0;
-  for (let index = 0; index < body.length; index += 1) {
-    const character = body[index];
-    if (quote !== null) {
-      current += character;
-      if (character === "\\") {
-        const next = body[index + 1];
-        if (next !== undefined) {
-          current += next;
-          index += 1;
-        }
-      } else if (character === quote) {
-        quote = null;
+function parseSingleQuoted(text: string, start: number): { value: string; end: number } | undefined {
+  let value = "";
+  for (let index = start + 1; index < text.length; index += 1) {
+    const ch = text[index];
+    if (ch === "'") {
+      if (text[index + 1] === "'") {
+        value += "'";
+        index += 1;
+        continue;
       }
+      return { value, end: index + 1 };
+    }
+    value += ch;
+  }
+  return undefined;
+}
+
+function isQuoteStartDelimiter(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "[" || ch === "{" || ch === "," || ch === ":";
+}
+
+/**
+ * Strip a trailing YAML `#` comment outside quoted strings.
+ *
+ * Returns `undefined` if a quoted string on the line is unclosed.
+ * Unquoted apostrophes inside tokens (e.g. `[don't/*.ts]`) are treated as
+ * literal characters rather than starting a quoted string.
+ */
+function stripInlineComment(line: string): string | undefined {
+  let canStartQuote = true;
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index];
+    if (canStartQuote && ch === '"') {
+      const parsed = parseDoubleQuoted(line, index);
+      if (parsed === undefined) return undefined;
+      index = parsed.end - 1;
+      canStartQuote = false;
       continue;
     }
-    if (character === '"' || character === "'") {
-      quote = character;
-      current += character;
+    if (canStartQuote && ch === "'") {
+      const parsed = parseSingleQuoted(line, index);
+      if (parsed === undefined) return undefined;
+      index = parsed.end - 1;
+      canStartQuote = false;
       continue;
     }
-    if (character === "\\") {
-      current += character;
-      const next = body[index + 1];
-      if (next !== undefined) {
-        current += next;
+    if (ch === "#" && (index === 0 || line[index - 1] === " " || line[index - 1] === "\t")) {
+      return line.slice(0, index).trimEnd();
+    }
+    canStartQuote = isQuoteStartDelimiter(ch);
+  }
+  return line.trimEnd();
+}
+
+function parseSingleScalar(raw: string): { ok: true; value: string } | { ok: false } {
+  const stripped = stripInlineComment(raw);
+  if (stripped === undefined) return { ok: false };
+  const trimmed = stripped.trim();
+  if (trimmed.length === 0) return { ok: true, value: "" };
+
+  if (trimmed[0] === '"') {
+    const parsed = parseDoubleQuoted(trimmed, 0);
+    if (parsed === undefined) return { ok: false };
+    if (trimmed.slice(parsed.end).trim().length > 0) return { ok: false };
+    return { ok: true, value: parsed.value };
+  }
+  if (trimmed[0] === "'") {
+    const parsed = parseSingleQuoted(trimmed, 0);
+    if (parsed === undefined) return { ok: false };
+    if (trimmed.slice(parsed.end).trim().length > 0) return { ok: false };
+    return { ok: true, value: parsed.value };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function updateFlowDepth(
+  line: string,
+  state: { brackets: number; braces: number }
+): boolean {
+  let canStartQuote = true;
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index];
+    if (canStartQuote && ch === '"') {
+      const parsed = parseDoubleQuoted(line, index);
+      if (parsed === undefined) return false;
+      index = parsed.end - 1;
+      canStartQuote = false;
+      continue;
+    }
+    if (canStartQuote && ch === "'") {
+      const parsed = parseSingleQuoted(line, index);
+      if (parsed === undefined) return false;
+      index = parsed.end - 1;
+      canStartQuote = false;
+      continue;
+    }
+    if (ch === "\\") {
+      index += 1;
+      canStartQuote = false;
+      continue;
+    }
+    if (ch === "[") {
+      state.brackets += 1;
+    } else if (ch === "]") {
+      state.brackets -= 1;
+      if (state.brackets < 0) return false;
+    } else if (ch === "{") {
+      state.braces += 1;
+    } else if (ch === "}") {
+      state.braces -= 1;
+      if (state.braces < 0) return false;
+    }
+    canStartQuote = isQuoteStartDelimiter(ch);
+  }
+  return true;
+}
+
+function collectFlowArray(
+  firstChunk: string,
+  frontmatter: string[],
+  startLine: number
+): { text: string; endLine: number } | undefined {
+  const depth = { brackets: 0, braces: 0 };
+  if (!updateFlowDepth(firstChunk, depth)) return undefined;
+  const chunks = [firstChunk];
+  let endLine = startLine;
+  while (depth.brackets > 0 || depth.braces > 0) {
+    endLine += 1;
+    if (endLine >= frontmatter.length) return undefined;
+    const rawLine = frontmatter[endLine];
+    if (hasTabIndent(rawLine)) return undefined;
+    const stripped = stripInlineComment(rawLine);
+    if (stripped === undefined) return undefined;
+    if (!updateFlowDepth(stripped, depth)) return undefined;
+    chunks.push(stripped);
+  }
+  return { text: chunks.join("\n"), endLine };
+}
+
+function parseFlowArray(raw: string): string[] | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("[")) return undefined;
+
+  const entries: string[] = [];
+  let index = 1;
+  const skipWhitespace = (): void => {
+    while (
+      index < trimmed.length &&
+      (trimmed[index] === " " ||
+        trimmed[index] === "\t" ||
+        trimmed[index] === "\r" ||
+        trimmed[index] === "\n")
+    ) {
+      index += 1;
+    }
+  };
+
+  for (;;) {
+    skipWhitespace();
+    if (index >= trimmed.length) return undefined;
+    if (trimmed[index] === "]") {
+      if (trimmed.slice(index + 1).trim().length > 0) return undefined;
+      return entries;
+    }
+    if (trimmed[index] === ",") return undefined;
+
+    if (trimmed[index] === '"') {
+      const parsed = parseDoubleQuoted(trimmed, index);
+      if (parsed === undefined) return undefined;
+      index = parsed.end;
+      if (parsed.value.length > 0) entries.push(parsed.value);
+    } else if (trimmed[index] === "'") {
+      const parsed = parseSingleQuoted(trimmed, index);
+      if (parsed === undefined) return undefined;
+      index = parsed.end;
+      if (parsed.value.length > 0) entries.push(parsed.value);
+    } else {
+      let token = "";
+      let innerBrackets = 0;
+      let innerBraces = 0;
+      while (index < trimmed.length) {
+        const ch = trimmed[index];
+        if (ch === "\\") {
+          token += ch;
+          const next = trimmed[index + 1];
+          if (next !== undefined) {
+            token += next;
+            index += 1;
+          }
+          index += 1;
+          continue;
+        }
+        if (ch === "[") {
+          innerBrackets += 1;
+          token += ch;
+          index += 1;
+          continue;
+        }
+        if (ch === "]") {
+          if (innerBrackets === 0) break;
+          innerBrackets -= 1;
+          token += ch;
+          index += 1;
+          continue;
+        }
+        if (ch === "{") {
+          innerBraces += 1;
+          token += ch;
+          index += 1;
+          continue;
+        }
+        if (ch === "}") {
+          if (innerBraces === 0) return undefined;
+          innerBraces -= 1;
+          token += ch;
+          index += 1;
+          continue;
+        }
+        if (ch === "," && innerBrackets === 0 && innerBraces === 0) break;
+        if (ch === "\n" || ch === "\r") break;
+        token += ch;
         index += 1;
       }
+      if (innerBrackets !== 0 || innerBraces !== 0) return undefined;
+      const item = token.trim();
+      if (item.length > 0) entries.push(item);
+    }
+
+    skipWhitespace();
+    if (index >= trimmed.length) return undefined;
+    if (trimmed[index] === ",") {
+      index += 1;
       continue;
     }
-    if (character === "[") brackets += 1;
-    if (character === "]") brackets -= 1;
-    if (character === "{") braces += 1;
-    if (character === "}") braces -= 1;
-    if (character === "," && brackets === 0 && braces === 0) {
-      entries.push(current);
-      current = "";
+    if (trimmed[index] === "]") {
       continue;
     }
-    current += character;
+    return undefined;
   }
-  entries.push(current);
-  return entries.map(stripQuotes).filter((entry) => entry.length > 0);
+}
+
+function parseCommaList(raw: string): { ok: true; paths: string[] | undefined } | { ok: false } {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === "null" || trimmed === "~") {
+    return { ok: true, paths: undefined };
+  }
+
+  const entries: string[] = [];
+  let index = 0;
+  const skipSpaces = (): void => {
+    while (index < trimmed.length && (trimmed[index] === " " || trimmed[index] === "\t")) {
+      index += 1;
+    }
+  };
+
+  while (index < trimmed.length) {
+    skipSpaces();
+    if (index >= trimmed.length) break;
+    if (trimmed[index] === '"') {
+      const parsed = parseDoubleQuoted(trimmed, index);
+      if (parsed === undefined) return { ok: false };
+      index = parsed.end;
+      if (parsed.value.length > 0) entries.push(parsed.value);
+      skipSpaces();
+      if (index < trimmed.length) {
+        if (trimmed[index] !== ",") return { ok: false };
+        index += 1;
+      }
+    } else if (trimmed[index] === "'") {
+      const parsed = parseSingleQuoted(trimmed, index);
+      if (parsed === undefined) return { ok: false };
+      index = parsed.end;
+      if (parsed.value.length > 0) entries.push(parsed.value);
+      skipSpaces();
+      if (index < trimmed.length) {
+        if (trimmed[index] !== ",") return { ok: false };
+        index += 1;
+      }
+    } else {
+      let token = "";
+      let brackets = 0;
+      let braces = 0;
+      while (index < trimmed.length) {
+        const ch = trimmed[index];
+        if (ch === "\\") {
+          token += ch;
+          const next = trimmed[index + 1];
+          if (next !== undefined) {
+            token += next;
+            index += 1;
+          }
+          index += 1;
+          continue;
+        }
+        if (ch === "[") {
+          brackets += 1;
+        } else if (ch === "]") {
+          brackets -= 1;
+          if (brackets < 0) return { ok: false };
+        } else if (ch === "{") {
+          braces += 1;
+        } else if (ch === "}") {
+          braces -= 1;
+          if (braces < 0) return { ok: false };
+        } else if (ch === "," && brackets === 0 && braces === 0) {
+          index += 1;
+          break;
+        }
+        token += ch;
+        index += 1;
+      }
+      if (brackets !== 0 || braces !== 0) return { ok: false };
+      const item = token.trim();
+      if (item.length > 0) entries.push(item);
+    }
+  }
+
+  return { ok: true, paths: entries.length > 0 ? entries : undefined };
+}
+
+function validateOtherValue(
+  rawValue: string,
+  indent: number
+):
+  | { ok: true; blockScalarIndent?: number; openFlow?: { brackets: number; braces: number } }
+  | { ok: false } {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) return { ok: true };
+  if (BLOCK_SCALAR_HEADER.test(trimmed)) {
+    return { ok: true, blockScalarIndent: indent };
+  }
+  const stripped = stripInlineComment(trimmed);
+  if (stripped === undefined) return { ok: false };
+  const clean = stripped.trim();
+  if (clean.length === 0) return { ok: true };
+  if (clean[0] === '"' || clean[0] === "'") {
+    return parseSingleScalar(clean).ok ? { ok: true } : { ok: false };
+  }
+  if (clean[0] === "[" || clean[0] === "{") {
+    const depth = { brackets: 0, braces: 0 };
+    if (!updateFlowDepth(clean, depth)) return { ok: false };
+    if (depth.brackets > 0 || depth.braces > 0) {
+      return { ok: true, openFlow: depth };
+    }
+  }
+  return { ok: true };
+}
+
+function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
+  let blockScalarIndent: number | null = null;
+  let openFlow: { brackets: number; braces: number } | null = null;
+  let prevKeyIndent: number | null = null;
+  let foundPaths = false;
+  let parsedPaths: string[] | undefined;
+
+  for (let index = 0; index < frontmatter.length; index += 1) {
+    const line = frontmatter[index];
+    if (line.trim().length === 0) continue;
+
+    if (blockScalarIndent !== null) {
+      const indent = leadingSpaces(line);
+      if (indent > blockScalarIndent || (blockScalarIndent === 0 && line.startsWith("\t"))) {
+        continue;
+      }
+      blockScalarIndent = null;
+    }
+
+    if (hasTabIndent(line)) return undefined;
+    const indent = leadingSpaces(line);
+    const trimmed = line.slice(indent);
+    if (trimmed.startsWith("#")) continue;
+
+    if (openFlow !== null) {
+      const stripped = stripInlineComment(trimmed);
+      if (stripped === undefined) return undefined;
+      if (!updateFlowDepth(stripped, openFlow)) return undefined;
+      if (openFlow.brackets === 0 && openFlow.braces === 0) openFlow = null;
+      continue;
+    }
+
+    const pathsHeader = indent === 0 ? PATHS_HEADER.exec(trimmed) : null;
+    if (pathsHeader !== null) {
+      prevKeyIndent = 0;
+      const rawRemainder = pathsHeader[1] ?? "";
+      const stripped = stripInlineComment(rawRemainder);
+      if (stripped === undefined) return undefined;
+      const value = stripped.trim();
+
+      if (value.startsWith("[")) {
+        const collected = collectFlowArray(value, frontmatter, index);
+        if (collected === undefined) return undefined;
+        const parsed = parseFlowArray(collected.text);
+        if (parsed === undefined) return undefined;
+        index = collected.endLine;
+        parsedPaths = parsed;
+        foundPaths = true;
+        continue;
+      }
+
+      if (value.length > 0) {
+        const parsed = parseCommaList(value);
+        if (!parsed.ok) return undefined;
+        parsedPaths = parsed.paths;
+        foundPaths = true;
+        continue;
+      }
+
+      // Empty `paths:` header — collect block list or indented flow array on following lines.
+      const items: string[] = [];
+      let handledFlow = false;
+      for (let cursor = index + 1; cursor < frontmatter.length; cursor += 1) {
+        const subLine = frontmatter[cursor];
+        if (subLine.trim().length === 0) continue;
+        if (hasTabIndent(subLine)) return undefined;
+        const subIndent = leadingSpaces(subLine);
+        const subTrimmed = subLine.slice(subIndent);
+        if (subTrimmed.startsWith("#")) continue;
+
+        if (items.length === 0 && subTrimmed.startsWith("[")) {
+          const subStripped = stripInlineComment(subTrimmed);
+          if (subStripped === undefined) return undefined;
+          const collected = collectFlowArray(subStripped.trim(), frontmatter, cursor);
+          if (collected === undefined) return undefined;
+          const parsed = parseFlowArray(collected.text);
+          if (parsed === undefined) return undefined;
+          index = collected.endLine;
+          parsedPaths = parsed;
+          foundPaths = true;
+          handledFlow = true;
+          break;
+        }
+
+        const listMatch = LIST_ITEM.exec(subTrimmed);
+        if (listMatch !== null) {
+          const scalar = parseSingleScalar(listMatch[1] ?? "");
+          if (!scalar.ok) return undefined;
+          if (scalar.value.length > 0) items.push(scalar.value);
+          index = cursor;
+          continue;
+        }
+
+        if (subIndent === 0) break;
+        // Indented non-list content directly under `paths:` is not a valid paths list.
+        return undefined;
+      }
+
+      if (!handledFlow) {
+        parsedPaths = items.length > 0 ? items : undefined;
+        foundPaths = true;
+      }
+      continue;
+    }
+
+    const listMatch = LIST_ITEM.exec(trimmed);
+    if (listMatch !== null) {
+      const checked = validateOtherValue(listMatch[1] ?? "", indent);
+      if (!checked.ok) return undefined;
+      if (checked.blockScalarIndent !== undefined) blockScalarIndent = checked.blockScalarIndent;
+      if (checked.openFlow !== undefined) openFlow = checked.openFlow;
+      continue;
+    }
+
+    const mappingMatch = MAPPING_ENTRY.exec(trimmed);
+    if (mappingMatch !== null) {
+      prevKeyIndent = indent;
+      const checked = validateOtherValue(mappingMatch[1] ?? "", indent);
+      if (!checked.ok) return undefined;
+      if (checked.blockScalarIndent !== undefined) blockScalarIndent = checked.blockScalarIndent;
+      if (checked.openFlow !== undefined) openFlow = checked.openFlow;
+      continue;
+    }
+
+    // Indented continuation of a plain multiline scalar is allowed; a bare
+    // non-mapping line at column 0 (or not indented under a key) is malformed.
+    if (indent === 0 || prevKeyIndent === null || indent <= prevKeyIndent) {
+      return undefined;
+    }
+    if (stripInlineComment(trimmed) === undefined) return undefined;
+  }
+
+  if (openFlow !== null) return undefined;
+  return foundPaths ? parsedPaths : undefined;
 }
 
 /**
@@ -114,12 +573,12 @@ function splitInlineList(value: string): string[] {
  */
 export function parseRule(content: string): ParsedRule {
   const source = content.startsWith("\uFEFF") ? content.slice(1) : content;
-  const lines = source.split(/\r?\n/);
-  if (lines[0]?.trim() !== DELIMITER) return { body: source };
+  const lines = source.split(/\r?\n/u);
+  if (lines[0] === undefined || !DELIMITER_LINE.test(lines[0])) return { body: source };
 
   let end = -1;
   for (let index = 1; index < lines.length; index += 1) {
-    if (lines[index].trim() === DELIMITER) {
+    if (DELIMITER_LINE.test(lines[index])) {
       end = index;
       break;
     }
@@ -128,30 +587,6 @@ export function parseRule(content: string): ParsedRule {
 
   const frontmatter = lines.slice(1, end);
   const body = lines.slice(end + 1).join("\n").replace(/^\n+/u, "");
-  const paths = parsePaths(frontmatter);
+  const paths = parseFrontmatterPaths(frontmatter);
   return paths === undefined ? { body } : { paths, body };
-}
-
-function parsePaths(frontmatter: string[]): string[] | undefined {
-  const index = frontmatter.findIndex((line) => /^paths\s*:/u.test(line));
-  if (index === -1) return undefined;
-  const value = frontmatter[index].replace(/^paths\s*:/u, "").trim();
-  if (value.length > 0) {
-    // A malformed inline list is a YAML parse failure: load the rule without
-    // paths instead of scoping it to a pattern that can never match.
-    if (!isBalancedInline(value)) return undefined;
-    const inline = splitInlineList(value);
-    return inline.length > 0 ? inline : undefined;
-  }
-
-  const paths: string[] = [];
-  for (let cursor = index + 1; cursor < frontmatter.length; cursor += 1) {
-    const line = frontmatter[cursor];
-    if (line.trim().length === 0 || line.trim().startsWith("#")) continue;
-    const match = /^\s*-\s+(.*)$/u.exec(line);
-    if (match === null) break;
-    const path = stripQuotes(match[1]);
-    if (path.length > 0) paths.push(path);
-  }
-  return paths.length > 0 ? paths : undefined;
 }

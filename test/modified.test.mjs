@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseMemory, touchModified } from "../lib/memory-frontmatter.js";
@@ -9,34 +9,117 @@ import { MemoryStore } from "../lib/store.js";
 const FIXED = new Date("2026-01-02T03:04:05.000Z");
 const STAMP = FIXED.toISOString();
 
-test("touchModified updates nested and top-level values in place", () => {
+test("touchModified updates metadata.modified in place and adds metadata block when missing", () => {
   const nested = "---\nname: a\ndescription: d\nmetadata:\n  type: user\n---\n\nbody\n";
   assert.equal(
     touchModified(nested, FIXED),
     `---\nname: a\ndescription: d\nmetadata:\n  modified: ${STAMP}\n  type: user\n---\n\nbody\n`
   );
   assert.equal(
-    touchModified(`---\nname: a\nmetadata:\n  modified: 2020-01-01T00:00:00.000Z\n---\nbody`, FIXED),
+    touchModified("---\nname: a\nmetadata:\n  modified: 2020-01-01T00:00:00.000Z\n---\nbody", FIXED),
     `---\nname: a\nmetadata:\n  modified: ${STAMP}\n---\nbody`
   );
+  // No metadata block: insert metadata:\n  modified: <iso> instead of top-level modified.
   assert.equal(
-    touchModified("---\nname: a\nmodified: 2020-01-01T00:00:00.000Z\n---\nbody", FIXED),
-    `---\nname: a\nmodified: ${STAMP}\n---\nbody`
+    touchModified("---\nname: a\ndescription: d\n---\nbody", FIXED),
+    `---\nname: a\ndescription: d\nmetadata:\n  modified: ${STAMP}\n---\nbody`
+  );
+  // Top-level modified is ignored by DSH-only schema; metadata.modified is added.
+  const withTop = touchModified("---\nname: a\nmodified: 2020-01-01T00:00:00.000Z\n---\nbody", FIXED);
+  assert.equal(
+    withTop,
+    `---\nname: a\nmodified: 2020-01-01T00:00:00.000Z\nmetadata:\n  modified: ${STAMP}\n---\nbody`
+  );
+  assert.equal(parseMemory(withTop).modified, STAMP);
+});
+
+test("touchModified handles comments, blank lines, indent levels, nested sub-objects, and indented delimiters", () => {
+  // Blank line inside metadata must NOT cause a duplicate modified key.
+  const withBlank = [
+    "---",
+    "name: a",
+    "metadata: # comment",
+    "  # comment",
+    "  type: user",
+    "",
+    "  nested:",
+    "    modified: 1999-01-01T00:00:00.000Z",
+    "",
+    "  modified: 2020-01-01T00:00:00.000Z",
+    "---",
+    "body"
+  ].join("\n");
+  const updated = touchModified(withBlank, FIXED);
+  assert.equal(
+    updated,
+    [
+      "---",
+      "name: a",
+      "metadata: # comment",
+      "  # comment",
+      "  type: user",
+      "",
+      "  nested:",
+      "    modified: 1999-01-01T00:00:00.000Z",
+      "",
+      `  modified: ${STAMP}`,
+      "---",
+      "body"
+    ].join("\n")
+  );
+  assert.equal(parseMemory(updated).modified, STAMP);
+
+  // Preserve 4-space child indentation when inserting modified.
+  const fourSpace = "---\nname: a\nmetadata:\n    type: project\n---\nbody\n";
+  assert.equal(
+    touchModified(fourSpace, FIXED),
+    `---\nname: a\nmetadata:\n    modified: ${STAMP}\n    type: project\n---\nbody\n`
+  );
+
+  // Deeper nested modified under metadata does not prevent inserting direct metadata.modified.
+  const nestedOnly = "---\nname: a\nmetadata:\n  type: project\n  nested:\n    modified: 1999-01-01T00:00:00.000Z\n---\nbody\n";
+  const updatedNestedOnly = touchModified(nestedOnly, FIXED);
+  assert.equal(
+    updatedNestedOnly,
+    `---\nname: a\nmetadata:\n  modified: ${STAMP}\n  type: project\n  nested:\n    modified: 1999-01-01T00:00:00.000Z\n---\nbody\n`
+  );
+  assert.equal(parseMemory(updatedNestedOnly).modified, STAMP);
+
+  // Empty flow mapping metadata: {} is expanded cleanly.
+  assert.equal(
+    touchModified("---\nname: a\nmetadata: {}\n---\nbody\n", FIXED),
+    `---\nname: a\nmetadata:\n  modified: ${STAMP}\n---\nbody\n`
+  );
+
+  // Indented `---` inside a block scalar is not treated as the closing delimiter.
+  const blockScalar = "---\nname: a\ndescription: |\n  ---\nmetadata:\n  type: user\n---\nbody\n";
+  assert.equal(
+    touchModified(blockScalar, FIXED),
+    `---\nname: a\ndescription: |\n  ---\nmetadata:\n  modified: ${STAMP}\n  type: user\n---\nbody\n`
   );
 });
 
 test("touchModified preserves CRLF, BOM and files without frontmatter", () => {
   const crlf = "\uFEFF---\r\nname: a\r\nmetadata:\r\n  type: user\r\n---\r\nbody\r\n";
   const result = touchModified(crlf, FIXED);
-  assert.match(result, new RegExp(`\\uFEFF---\\r\\nname: a\\r\\nmetadata:\\r\\n  modified: ${STAMP}\\r\\n  type: user\\r\\n---\\r\\nbody\\r\\n`));
-  assert.equal(result.includes("\n"), true);
-  assert.equal(result.includes("\r\n"), true);
+  assert.equal(
+    result,
+    `\uFEFF---\r\nname: a\r\nmetadata:\r\n  modified: ${STAMP}\r\n  type: user\r\n---\r\nbody\r\n`
+  );
+
+  const crlfNoMetadata = "\uFEFF---\r\nname: a\r\n---\r\nbody\r\n";
+  assert.equal(
+    touchModified(crlfNoMetadata, FIXED),
+    `\uFEFF---\r\nname: a\r\nmetadata:\r\n  modified: ${STAMP}\r\n---\r\nbody\r\n`
+  );
+
   assert.equal(touchModified("plain body\n", FIXED), "plain body\n");
   assert.equal(touchModified("---\nname: a\n", FIXED), "---\nname: a\n");
 });
 
-test("memory writes record modified, edits refresh it, and MEMORY.md is untouched", async () => {
+test("memory writes record modified, edits refresh it, and MEMORY.md is untouched", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "dsh-auto-memory-modified-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
   const store = new MemoryStore({
     root,
     maxFileBytes: 65_536,
@@ -77,10 +160,10 @@ test("memory writes record modified, edits refresh it, and MEMORY.md is untouche
   assert.equal(parseMemory(renamed).modified, thirdStamp);
 });
 
-test("parseMemory reads both metadata.modified and top-level modified", () => {
+test("parseMemory reads only metadata.modified (DSH-only schema)", () => {
   assert.equal(
     parseMemory("---\nname: a\nmodified: 2026-01-02T03:04:05.000Z\n---\nbody").modified,
-    "2026-01-02T03:04:05.000Z"
+    undefined
   );
   assert.equal(
     parseMemory(

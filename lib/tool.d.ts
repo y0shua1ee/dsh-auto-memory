@@ -6,6 +6,11 @@ export interface MemoryProject {
     store: MemoryStore;
 }
 export type ProjectFor = (agent: Agent, signal?: AbortSignal) => Promise<MemoryProject>;
+export interface MemoryToolConfig {
+    projectFor: ProjectFor;
+    inject?: boolean;
+    memoryRootLabel?: string;
+}
 declare const MEMORY_PARAMETERS: {
     readonly command: {
         readonly type: "string";
@@ -104,7 +109,5 @@ export type MemoryToolOptions = DefineToolOptions<typeof MEMORY_PARAMETERS, type
  * free of `defineTool` imports lets the command semantics be tested without a
  * running harness.
  */
-export declare function buildMemoryToolOptions({ projectFor }: {
-    projectFor: ProjectFor;
-}): MemoryToolOptions;
+export declare function buildMemoryToolOptions({ projectFor, inject, memoryRootLabel }: MemoryToolConfig): MemoryToolOptions;
 export {};

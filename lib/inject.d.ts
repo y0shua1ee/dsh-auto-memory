@@ -20,14 +20,14 @@ export type ProjectFor = (agent: Agent, signal?: AbortSignal) => Promise<Injecti
  */
 export declare function hasIndexEntries(content: string): boolean;
 export declare function isSubagent(agent: Agent): boolean;
-export declare function enterWithMessage(agent: Agent, messages: UserMessage[], decision: EnterDecision, message: UserMessage, isManaged: (candidate: UserMessage) => boolean): PreStepDecision;
+export declare function enterWithMessage(agent: Agent, messages: UserMessage[], decision: EnterDecision, message: UserMessage, isManaged: (candidate: UserMessage) => boolean, step?: number): PreStepDecision;
 /**
  * Create the `agent/pre-step` listener that injects the project index.
  *
  * The index is re-read on every step. The rendered snapshot's digest is
- * recorded in the message source, so the same snapshot is never injected
- * twice; after compaction the old message leaves the surface and the next step
- * injects the current index again.
+ * compared against only the chronologically last `auto-memory` message so
+ * `A -> B -> A` reversions re-inject `A` and an emptied index explicitly
+ * supersedes an earlier non-empty snapshot.
  */
 export declare function createPreStepHandler({ projectFor, config, logger }: {
     projectFor: ProjectFor;

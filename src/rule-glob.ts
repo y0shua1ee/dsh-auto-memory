@@ -1,15 +1,33 @@
 /**
  * Small glob matcher for rule `paths` patterns.
  *
- * Supports `*`, `**`, `?`, brace expansion (`{a,b}`), and character classes
- * (`[abc]`). Patterns are relative to the rule's base directory and use `/`
- * separators on every platform.
+ * Supports `*`, `**`, `?`, brace expansion (`{a,b}`), trailing-slash directory
+ * patterns (`docs/`), and character classes (`[abc]`, `[!abc]`). Patterns are
+ * relative to the rule's base directory and use `/` separators on every
+ * platform.
+ *
+ * Compiled globs evaluate with a linear-time O(N·M) Thompson NFA over the
+ * parsed token stream, eliminating catastrophic RegExp backtracking on any
+ * combination of single-segment or recursive wildcards.
  */
 
-const EXPANSION_BUDGET = 1000;
+const EXPANSION_MAX_PATTERNS = 1000;
+const EXPANSION_MAX_BYTES = 4 * 1024 * 1024;
 const COMPILED_CACHE = new Map<string, RegExp>();
 const COMPILED_CACHE_LIMIT = 2000;
+const MAX_PATTERN_LENGTH = 4096;
 const NEVER = /^(?!)$/u;
+
+export interface GlobOptions {
+  /** Override case sensitivity (defaults to `process.platform === "win32"`). */
+  caseInsensitive?: boolean;
+}
+
+interface ExpansionState {
+  output: string[];
+  bytes: number;
+  overflowed: boolean;
+}
 
 function findBrace(pattern: string, from: number): { start: number; end: number } | undefined {
   let depth = 0;
@@ -37,49 +55,103 @@ function splitAlternatives(inner: string): string[] {
   const parts: string[] = [];
   let current = "";
   let depth = 0;
-  for (const character of inner) {
-    if (character === "{") depth += 1;
-    if (character === "}") depth -= 1;
-    if (character === "," && depth === 0) {
+  for (let index = 0; index < inner.length; index += 1) {
+    const character = inner[index];
+    if (character === "\\") {
+      current += character;
+      const next = inner[index + 1];
+      if (next !== undefined) {
+        current += next;
+        index += 1;
+      }
+      continue;
+    }
+    if (character === "{") {
+      depth += 1;
+    } else if (character === "}") {
+      if (depth > 0) depth -= 1;
+    } else if (character === "," && depth === 0) {
       parts.push(current);
       current = "";
-    } else {
-      current += character;
+      continue;
     }
+    current += character;
   }
   parts.push(current);
   return parts;
 }
 
-function expandInto(pattern: string, from: number, output: string[]): void {
-  if (output.length >= EXPANSION_BUDGET) return;
-  const brace = findBrace(pattern, from);
-  if (brace === undefined) {
-    output.push(pattern);
+function expandInto(pattern: string, from: number, state: ExpansionState): void {
+  if (state.overflowed) return;
+  let cursor = from;
+  for (;;) {
+    const brace = findBrace(pattern, cursor);
+    if (brace === undefined) {
+      const size = Buffer.byteLength(pattern, "utf8");
+      if (
+        state.output.length + 1 > EXPANSION_MAX_PATTERNS ||
+        state.bytes + size > EXPANSION_MAX_BYTES
+      ) {
+        state.overflowed = true;
+        return;
+      }
+      state.output.push(pattern);
+      state.bytes += size;
+      return;
+    }
+    const alternatives = splitAlternatives(pattern.slice(brace.start + 1, brace.end));
+    if (alternatives.length < 2) {
+      cursor = brace.end + 1;
+      continue;
+    }
+    if (state.output.length + alternatives.length > EXPANSION_MAX_PATTERNS) {
+      state.overflowed = true;
+      return;
+    }
+    const prefix = pattern.slice(0, brace.start);
+    const suffix = pattern.slice(brace.end + 1);
+    const prefixBytes = Buffer.byteLength(prefix, "utf8");
+    const suffixHasBrace = suffix.includes("{");
+    const suffixBytes = Buffer.byteLength(suffix, "utf8");
+    for (const alternative of alternatives) {
+      if (state.overflowed) return;
+      const altBytes = Buffer.byteLength(alternative, "utf8");
+      const minBytes = prefixBytes + altBytes + (suffixHasBrace ? 0 : suffixBytes);
+      if (state.bytes + minBytes > EXPANSION_MAX_BYTES) {
+        state.overflowed = true;
+        return;
+      }
+      expandInto(`${prefix}${alternative}${suffix}`, brace.start, state);
+    }
     return;
-  }
-  const alternatives = splitAlternatives(pattern.slice(brace.start + 1, brace.end));
-  if (alternatives.length < 2) {
-    expandInto(pattern, brace.end + 1, output);
-    return;
-  }
-  const prefix = pattern.slice(0, brace.start);
-  const suffix = pattern.slice(brace.end + 1);
-  for (const alternative of alternatives) {
-    if (output.length >= EXPANSION_BUDGET) break;
-    expandInto(`${prefix}${alternative}${suffix}`, brace.start, output);
   }
 }
 
 /**
- * Expand brace alternatives with a hard budget. A pattern over budget is
- * returned unexpanded, so its literal braces match nothing rather than
- * consuming unbounded memory.
+ * Expand brace alternatives across all patterns of a single rule under a shared
+ * budget (at most 1,000 expanded patterns and 4 MiB total UTF-8 bytes).
+ *
+ * When expansion overflows either limit, the unexpanded original patterns are
+ * returned verbatim instead of a truncated partial expansion.
+ */
+export function expandRulePaths(patterns: readonly string[]): string[] {
+  if (patterns.length === 0) return [];
+  const state: ExpansionState = { output: [], bytes: 0, overflowed: false };
+  for (const pattern of patterns) {
+    expandInto(pattern, 0, state);
+    if (state.overflowed) return [...patterns];
+  }
+  return state.output.length > 0 ? state.output : [...patterns];
+}
+
+/**
+ * Expand brace alternatives for one pattern with a hard pattern-count (1,000)
+ * and total UTF-8 size (4 MiB) budget. A pattern over budget is returned
+ * unexpanded, so its literal braces match nothing rather than consuming
+ * unbounded memory.
  */
 export function expandBraces(pattern: string): string[] {
-  const output: string[] = [];
-  expandInto(pattern, 0, output);
-  return output.length > 0 ? output : [pattern];
+  return expandRulePaths([pattern]);
 }
 
 interface NormalizedPattern {
@@ -87,37 +159,60 @@ interface NormalizedPattern {
   anchored: boolean;
 }
 
-function normalizePattern(pattern: string): NormalizedPattern {
-  let value = pattern.replace(/^\.\//u, "");
-  if (value.startsWith("/")) {
-    return { pattern: value.replace(/^\/+/, ""), anchored: true };
+function hasUnescapedTrailingSlash(value: string): boolean {
+  if (!value.endsWith("/")) return false;
+  let backslashes = 0;
+  for (let index = value.length - 2; index >= 0 && value[index] === "\\"; index -= 1) {
+    backslashes += 1;
   }
-  return { pattern: value, anchored: value.includes("/") };
+  return backslashes % 2 === 0;
 }
 
-function escapeRegex(character: string): string {
-  return /[.*+?^${}()|[\]\\]/u.test(character) ? `\\${character}` : character;
+function normalizePattern(pattern: string): NormalizedPattern {
+  let value = pattern;
+  let anchored = false;
+  while (value.startsWith("./")) {
+    value = value.slice(2);
+    anchored = true;
+  }
+  if (value.startsWith("/")) {
+    value = value.replace(/^\/+/u, "");
+    anchored = true;
+  }
+  if (value.includes("/")) {
+    anchored = true;
+  }
+  if (value.length > 0 && hasUnescapedTrailingSlash(value)) {
+    while (value.length > 1 && hasUnescapedTrailingSlash(value.slice(0, -1))) {
+      value = value.slice(0, -1);
+    }
+    value = `${value}**`;
+  }
+  return { pattern: value, anchored };
 }
 
-/**
- * Compile one glob pattern into an anchored regular expression.
- */
-export function compileGlob(pattern: string): RegExp {
-  const cached = COMPILED_CACHE.get(pattern);
-  if (cached !== undefined) return cached;
-  const normalized = normalizePattern(pattern);
-  const source = normalized.pattern;
-  let expression = normalized.anchored ? "^" : "^(?:.*/)?";
+type GlobToken =
+  | { kind: "globstarSlash" }
+  | { kind: "globstar" }
+  | { kind: "star" }
+  | { kind: "qmark" }
+  | { kind: "slash" }
+  | { kind: "charClass"; regex: RegExp }
+  | { kind: "literal"; char: string; lower: string };
+
+function tokenizeGlob(source: string, caseInsensitive: boolean): GlobToken[] | undefined {
+  const tokens: GlobToken[] = [];
   for (let index = 0; index < source.length; index += 1) {
     const character = source[index];
     if (character === "\\") {
       const next = source[index + 1];
-      if (next !== undefined) {
-        expression += escapeRegex(next);
-        index += 1;
-      } else {
-        expression += "\\\\";
-      }
+      const literal = next !== undefined ? next : "\\";
+      tokens.push({ kind: "literal", char: literal, lower: literal.toLowerCase() });
+      if (next !== undefined) index += 1;
+      continue;
+    }
+    if (character === "/") {
+      tokens.push({ kind: "slash" });
       continue;
     }
     if (character === "*") {
@@ -125,19 +220,19 @@ export function compileGlob(pattern: string): RegExp {
       while (source[end + 1] === "*") end += 1;
       if (end > index) {
         if (source[end + 1] === "/") {
-          expression += "(?:.*/)?";
+          tokens.push({ kind: "globstarSlash" });
           index = end + 1;
         } else {
-          expression += ".*";
+          tokens.push({ kind: "globstar" });
           index = end;
         }
       } else {
-        expression += "[^/]*";
+        tokens.push({ kind: "star" });
       }
       continue;
     }
     if (character === "?") {
-      expression += "[^/]";
+      tokens.push({ kind: "qmark" });
       continue;
     }
     if (character === "[") {
@@ -152,36 +247,252 @@ export function compileGlob(pattern: string): RegExp {
           break;
         }
       }
-      if (close === -1) {
-        return NEVER;
-      }
+      if (close === -1) return undefined;
       let characterClass = source.slice(index + 1, close);
-      if (characterClass.startsWith("!")) characterClass = `^${characterClass.slice(1)}`;
-      expression += `[${characterClass}]`;
+      if (characterClass.length === 0) return undefined;
+      if (characterClass.startsWith("!") || characterClass.startsWith("^")) {
+        const inner = characterClass.slice(1);
+        if (inner.length === 0) return undefined;
+        characterClass = `^${inner}`;
+      }
+      let regex: RegExp;
+      try {
+        regex = new RegExp(`^(?!/)[${characterClass}]$`, caseInsensitive ? "i" : "");
+      } catch {
+        return undefined;
+      }
+      tokens.push({ kind: "charClass", regex });
       index = close;
       continue;
     }
-    if (character === "{" || character === "}") {
-      expression += `\\${character}`;
-      continue;
-    }
-    if ("\\.+^$()|".includes(character)) {
-      expression += `\\${character}`;
-      continue;
-    }
-    expression += character;
+    tokens.push({ kind: "literal", char: character, lower: character.toLowerCase() });
   }
-  expression += "$";
-  const compiled = new RegExp(expression);
+  return tokens;
+}
+
+function collapseTokens(tokens: GlobToken[]): GlobToken[] {
+  const collapsed: GlobToken[] = [];
+  for (const token of tokens) {
+    const previous = collapsed[collapsed.length - 1];
+    if (previous !== undefined) {
+      if (previous.kind === "globstarSlash" && token.kind === "globstarSlash") {
+        continue;
+      }
+      if (previous.kind === "globstarSlash" && token.kind === "globstar") {
+        collapsed[collapsed.length - 1] = { kind: "globstar" };
+        continue;
+      }
+      if (
+        previous.kind === "globstar" &&
+        (token.kind === "globstar" || token.kind === "globstarSlash" || token.kind === "star")
+      ) {
+        continue;
+      }
+      if (previous.kind === "star" && token.kind === "globstar") {
+        collapsed[collapsed.length - 1] = { kind: "globstar" };
+        continue;
+      }
+      if (previous.kind === "star" && token.kind === "star") {
+        continue;
+      }
+    }
+    collapsed.push(token);
+  }
+  return collapsed;
+}
+
+type NfaState =
+  | { kind: "accept" }
+  | { kind: "epsilon"; next: readonly [number, number] }
+  | { kind: "literal"; char: string; lower: string; next: number }
+  | { kind: "slash"; next: number }
+  | { kind: "qmark"; next: number }
+  | { kind: "charClass"; regex: RegExp; next: number }
+  | { kind: "star"; next: number }
+  | { kind: "globstar"; next: number }
+  | { kind: "globstarSlashLoop"; next: number };
+
+function buildNfa(tokens: GlobToken[]): NfaState[] {
+  const states: NfaState[] = [];
+  for (const token of tokens) {
+    const index = states.length;
+    switch (token.kind) {
+      case "globstarSlash":
+        // `(?:.*/)?`: skip directly to `index + 2` or enter loop at `index + 1`.
+        states.push({ kind: "epsilon", next: [index + 1, index + 2] });
+        states.push({ kind: "globstarSlashLoop", next: index + 2 });
+        break;
+      case "globstar":
+        states.push({ kind: "globstar", next: index + 1 });
+        break;
+      case "star":
+        states.push({ kind: "star", next: index + 1 });
+        break;
+      case "qmark":
+        states.push({ kind: "qmark", next: index + 1 });
+        break;
+      case "slash":
+        states.push({ kind: "slash", next: index + 1 });
+        break;
+      case "charClass":
+        states.push({ kind: "charClass", regex: token.regex, next: index + 1 });
+        break;
+      case "literal":
+        states.push({ kind: "literal", char: token.char, lower: token.lower, next: index + 1 });
+        break;
+    }
+  }
+  states.push({ kind: "accept" });
+  return states;
+}
+
+function createNfaMatcher(states: NfaState[], caseInsensitive: boolean): (input: string) => boolean {
+  const acceptState = states.length - 1;
+  const stamp = new Int32Array(states.length);
+  const stack: number[] = [];
+  let generation = 0;
+
+  const addClosure = (start: number, target: number[], gen: number): void => {
+    stack.length = 0;
+    stack.push(start);
+    while (stack.length > 0) {
+      const stateIndex = stack.pop()!;
+      if (stamp[stateIndex] === gen) continue;
+      stamp[stateIndex] = gen;
+      const state = states[stateIndex];
+      if (state.kind === "epsilon") {
+        stack.push(state.next[0], state.next[1]);
+      } else if (state.kind === "star" || state.kind === "globstar") {
+        target.push(stateIndex);
+        stack.push(state.next);
+      } else {
+        target.push(stateIndex);
+      }
+    }
+  };
+
+  return (input: string): boolean => {
+    generation += 1;
+    if (generation >= 0x7fff_0000) {
+      stamp.fill(0);
+      generation = 1;
+    }
+    let current: number[] = [];
+    let next: number[] = [];
+    addClosure(0, current, generation);
+
+    for (let i = 0; i < input.length; i += 1) {
+      if (current.length === 0) return false;
+      const ch = input[i];
+      const chLower = caseInsensitive ? ch.toLowerCase() : ch;
+      generation += 1;
+      if (generation >= 0x7fff_0000) {
+        stamp.fill(0);
+        generation = 1;
+      }
+      next.length = 0;
+
+      for (let k = 0; k < current.length; k += 1) {
+        const stateIndex = current[k];
+        const state = states[stateIndex];
+        switch (state.kind) {
+          case "literal":
+            if (caseInsensitive ? ch === state.char || chLower === state.lower : ch === state.char) {
+              addClosure(state.next, next, generation);
+            }
+            break;
+          case "slash":
+            if (ch === "/") addClosure(state.next, next, generation);
+            break;
+          case "qmark":
+            if (ch !== "/") addClosure(state.next, next, generation);
+            break;
+          case "charClass":
+            if (ch !== "/" && state.regex.test(ch)) addClosure(state.next, next, generation);
+            break;
+          case "star":
+            if (ch !== "/") addClosure(stateIndex, next, generation);
+            break;
+          case "globstar":
+            addClosure(stateIndex, next, generation);
+            break;
+          case "globstarSlashLoop":
+            addClosure(stateIndex, next, generation);
+            if (ch === "/") addClosure(state.next, next, generation);
+            break;
+          case "accept":
+          case "epsilon":
+            break;
+        }
+      }
+
+      const swap = current;
+      current = next;
+      next = swap;
+    }
+
+    return stamp[acceptState] === generation;
+  };
+}
+
+class LinearGlobRegExp extends RegExp {
+  readonly #match: (input: string) => boolean;
+
+  constructor(match: (input: string) => boolean, flags: string) {
+    super("(?:)", flags);
+    this.#match = match;
+  }
+
+  override test(input: string): boolean {
+    return this.#match(String(input));
+  }
+}
+
+/**
+ * Compile one glob pattern into an anchored linear-time matcher (`RegExp`
+ * subclass).
+ *
+ * Invalid character-class syntax or oversized patterns fail closed to a
+ * never-matching expression instead of throwing.
+ */
+export function compileGlob(pattern: string, options?: GlobOptions): RegExp {
+  const caseInsensitive = options?.caseInsensitive ?? process.platform === "win32";
+  const cacheKey = `${caseInsensitive ? "i" : "s"}\0${pattern}`;
+  const cached = COMPILED_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  let compiled: RegExp;
+  if (pattern.length > MAX_PATTERN_LENGTH) {
+    compiled = NEVER;
+  } else {
+    const normalized = normalizePattern(pattern);
+    const rawTokens = tokenizeGlob(normalized.pattern, caseInsensitive);
+    if (rawTokens === undefined) {
+      compiled = NEVER;
+    } else {
+      const collapsed = collapseTokens(rawTokens);
+      const first = collapsed[0];
+      const needsUnanchoredPrefix =
+        !normalized.anchored &&
+        (first === undefined || (first.kind !== "globstarSlash" && first.kind !== "globstar"));
+      const tokens: GlobToken[] = needsUnanchoredPrefix
+        ? [{ kind: "globstarSlash" }, ...collapsed]
+        : collapsed;
+      const states = buildNfa(tokens);
+      const match = createNfaMatcher(states, caseInsensitive);
+      compiled = new LinearGlobRegExp(match, caseInsensitive ? "i" : "");
+    }
+  }
+
   if (COMPILED_CACHE.size >= COMPILED_CACHE_LIMIT) COMPILED_CACHE.clear();
-  COMPILED_CACHE.set(pattern, compiled);
+  COMPILED_CACHE.set(cacheKey, compiled);
   return compiled;
 }
 
 /**
  * Test one `/`-separated relative path against a glob.
  */
-export function matchGlob(path: string, pattern: string): boolean {
-  const normalized = path.replaceAll("\\", "/").replace(/^\.\//u, "");
-  return expandBraces(pattern).some((expanded) => compileGlob(expanded).test(normalized));
+export function matchGlob(path: string, pattern: string, options?: GlobOptions): boolean {
+  const normalized = path.replaceAll("\\", "/").replace(/^(?:\.\/)+/u, "");
+  return expandBraces(pattern).some((expanded) => compileGlob(expanded, options).test(normalized));
 }
