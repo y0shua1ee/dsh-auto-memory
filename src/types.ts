@@ -33,22 +33,50 @@ export interface RuleRef {
  * `MessageSourceMap` is merge-extensible by design; declaring the plugin's own
  * kinds gives the injected messages a real type without pretending they are
  * one of the built-in producer kinds.
+ *
+ * Carrying `form: "notice"` with a one-line `summary` enables DSH chat UIs
+ * (`ContextInjectionRow`) to display a collapsed summary while keeping legacy
+ * opaque snapshots (omitting `form`) backwards-compatible.
  */
-export interface AutoMemorySource {
-  readonly kind: "auto-memory";
-  readonly form?: never;
-  readonly projectKey: string;
-  readonly digest: string;
-  readonly baseline: boolean;
-}
+export type AutoMemorySource =
+  | {
+      readonly kind: "auto-memory";
+      readonly form?: never;
+      readonly summary?: never;
+      readonly projectKey: string;
+      readonly digest: string;
+      readonly baseline: boolean;
+    }
+  | {
+      readonly kind: "auto-memory";
+      readonly form: "notice";
+      readonly summary: string;
+      readonly projectKey: string;
+      readonly digest: string;
+      readonly baseline: boolean;
+    };
 
-/** Source metadata for one injected batch of workspace rules. */
-export interface AutoRulesSource {
-  readonly kind: "auto-rules";
-  readonly form: "instructions";
-  readonly digest: string;
-  readonly rules: readonly RuleRef[];
-}
+/**
+ * Source metadata for one injected batch of workspace rules.
+ *
+ * Supports `"instructions"` (default/legacy form) as well as `"notice"` with a
+ * one-line `summary` for collapsed chat UI rows.
+ */
+export type AutoRulesSource =
+  | {
+      readonly kind: "auto-rules";
+      readonly form: "instructions";
+      readonly summary?: string;
+      readonly digest: string;
+      readonly rules: readonly RuleRef[];
+    }
+  | {
+      readonly kind: "auto-rules";
+      readonly form: "notice";
+      readonly summary: string;
+      readonly digest: string;
+      readonly rules: readonly RuleRef[];
+    };
 
 declare module "@deepseek-ai/dsh-llm/message" {
   interface MessageSourceMap {
@@ -61,7 +89,24 @@ declare module "@deepseek-ai/dsh-llm/message" {
 // dropped or becomes incompatible with UserMessage["source"].
 type SourceAugmented = AutoMemorySource extends UserMessage["source"]
   ? AutoRulesSource extends UserMessage["source"]
-    ? true
+    ? {
+        readonly kind: "auto-memory";
+        readonly form: "notice";
+        readonly summary: string;
+        readonly projectKey: string;
+        readonly digest: string;
+        readonly baseline: boolean;
+      } extends UserMessage["source"]
+      ? {
+          readonly kind: "auto-rules";
+          readonly form: "notice";
+          readonly summary: string;
+          readonly digest: string;
+          readonly rules: readonly RuleRef[];
+        } extends UserMessage["source"]
+        ? true
+        : false
+      : false
     : false
   : false;
 const messageSourceAugmented: SourceAugmented = true;
