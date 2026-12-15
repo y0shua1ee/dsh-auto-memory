@@ -77,6 +77,41 @@ function toPosix(value: string): string {
   return value.replaceAll("\\", "/");
 }
 
+/**
+ * Return the POSIX relative path from `root` to `target` when `target` is
+ * inside `root` (and not `root` itself), or `undefined` when it escapes.
+ */
+export function relativeInsideRoot(root: string, target: string): string | undefined {
+  const rel = relative(root, target);
+  if (rel.length === 0 || isAbsolute(rel)) return undefined;
+  const posix = toPosix(rel);
+  if (posix === ".." || posix.startsWith("../")) return undefined;
+  return posix;
+}
+
+/**
+ * Whether `rule` applies given the session's touched file paths.
+ *
+ * Unconditional rules (no `matchers`) always apply. Scoped user rules match
+ * against `cwd`; scoped project rules match against `ruleRoot`.
+ */
+export function ruleMatchesTouched(
+  rule: Pick<Rule, "scope" | "matchers">,
+  touched: Iterable<string>,
+  cwd: string,
+  ruleRoot: string
+): boolean {
+  if (rule.matchers.length === 0) return true;
+  const base = rule.scope === "user" ? cwd : ruleRoot;
+  for (const raw of touched) {
+    const absolute = isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw);
+    const posix = relativeInsideRoot(base, absolute);
+    if (posix === undefined) continue;
+    if (rule.matchers.some((matcher) => matcher.test(posix))) return true;
+  }
+  return false;
+}
+
 function truncateUtf8(value: string, maxBytes: number): { text: string; truncated: boolean } {
   const bytes = Buffer.from(value, "utf8");
   if (bytes.length <= maxBytes) return { text: value, truncated: false };
@@ -171,8 +206,7 @@ export class RuleIndex {
     }
     if (!info.isFile() || info.size > MAX_SOURCE_BYTES) return undefined;
     if (root.scope === "project") {
-      const within = relative(projectRootReal, real);
-      if (within.startsWith("..") || isAbsolute(within)) return undefined;
+      if (relativeInsideRoot(projectRootReal, real) === undefined) return undefined;
     }
 
     const cached = this.#cache.get(real);
@@ -218,10 +252,7 @@ export class RuleIndex {
     if (root.scope === "user") {
       display = displayPath(file);
     } else {
-      const relativePath = toPosix(relative(projectRoot, file));
-      display = relativePath.startsWith("..") || relativePath.length === 0
-        ? displayPath(file)
-        : relativePath;
+      display = relativeInsideRoot(projectRoot, file) ?? displayPath(file);
     }
 
     const rule: Rule = {

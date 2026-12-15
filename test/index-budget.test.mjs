@@ -172,3 +172,17 @@ test("memory tool leaves insert_line validation to the store", async () => {
   assert.match(inserted.output, /Inserted text at line 1/);
 });
 
+test("memory view rejects null or non-string path instead of defaulting to /memories", async () => {
+  const { store } = await fixture();
+  const tool = buildMemoryToolOptions({ projectFor: async () => ({ store }) });
+  const exec = { agent: { session: {}, inbox: {} } };
+  for (const path of [null, 123, ""]) {
+    await assert.rejects(
+      tool.execute({ command: "view", path }, exec),
+      (error) => error.code === "MEMORY_INVALID_PATH",
+      `path=${JSON.stringify(path)}`
+    );
+  }
+  const omitted = await tool.execute({ command: "view" }, exec);
+  assert.equal(omitted.path, "/memories");
+});

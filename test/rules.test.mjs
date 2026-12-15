@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseRule } from "../lib/rule-frontmatter.js";
 import { expandBraces, matchGlob } from "../lib/rule-glob.js";
-import { RuleIndex, renderRules } from "../lib/rules.js";
+import { RuleIndex, relativeInsideRoot, renderRules, ruleMatchesTouched } from "../lib/rules.js";
 
 test("rule frontmatter parses list, inline and comma forms", () => {
   const plain = parseRule("# Plain\n\nbody\n");
@@ -167,4 +167,19 @@ test("rule discovery walks deeper than three directories", async () => {
   const { rules } = await index.collect({ cwd: project, projectRoot: project });
   assert.equal(rules.length, 1);
   assert.match(rules[0].path, /a\/b\/c\/d\/deep\.md$/);
+});
+
+
+test("relativeInsideRoot and ruleMatchesTouched allow ..-prefixed filenames while rejecting traversal", () => {
+  const root = "/tmp/repo-root";
+  assert.equal(relativeInsideRoot(root, join(root, "..notes.ts")), "..notes.ts");
+  assert.equal(relativeInsideRoot(root, join(root, "src", "..helper.ts")), "src/..helper.ts");
+  assert.equal(relativeInsideRoot(root, root), undefined);
+  assert.equal(relativeInsideRoot(root, "/tmp/outside.ts"), undefined);
+  assert.equal(relativeInsideRoot(root, "/tmp/repo-root-sibling/a.ts"), undefined);
+
+  const rule = { scope: "project", matchers: [/\.ts$/] };
+  assert.equal(ruleMatchesTouched(rule, ["..notes.ts"], root, root), true);
+  assert.equal(ruleMatchesTouched(rule, ["../outside.ts"], root, root), false);
+  assert.equal(ruleMatchesTouched({ scope: "project", matchers: [] }, [], root, root), true);
 });

@@ -40,6 +40,18 @@ export interface RenderedRules {
     rules: RenderableRule[];
 }
 /**
+ * Return the POSIX relative path from `root` to `target` when `target` is
+ * inside `root` (and not `root` itself), or `undefined` when it escapes.
+ */
+export declare function relativeInsideRoot(root: string, target: string): string | undefined;
+/**
+ * Whether `rule` applies given the session's touched file paths.
+ *
+ * Unconditional rules (no `matchers`) always apply. Scoped user rules match
+ * against `cwd`; scoped project rules match against `ruleRoot`.
+ */
+export declare function ruleMatchesTouched(rule: Pick<Rule, "scope" | "matchers">, touched: Iterable<string>, cwd: string, ruleRoot: string): boolean;
+/**
  * Discover and cache rule files from user and project roots.
  *
  * Files are re-stat'ed on every collection; content is read again only when

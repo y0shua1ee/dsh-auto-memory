@@ -1,11 +1,9 @@
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import type { ContentBlock } from "@deepseek-ai/dsh-llm";
-import { isAbsolute, relative, resolve } from "node:path";
 import { enterWithMessage, isSubagent } from "./inject.js";
 import type { ProjectFor } from "./inject.js";
 import type { ResolvedConfig } from "./config.js";
-import { RULE_MESSAGE_KIND, RuleIndex, renderRules } from "./rules.js";
-import type { Rule } from "./rules.js";
+import { RULE_MESSAGE_KIND, RuleIndex, renderRules, ruleMatchesTouched } from "./rules.js";
 import type {
   Agent,
   AutoRulesMessage,
@@ -22,23 +20,6 @@ import type {
 } from "./types.js";
 
 const FILE_TOOLS = new Set(["read", "write", "edit"]);
-
-function toPosix(value: string): string {
-  return value.replaceAll("\\", "/");
-}
-
-function ruleMatches(rule: Rule, touched: Set<string>, cwd: string, ruleRoot: string): boolean {
-  if (rule.matchers.length === 0) return true;
-  const base = rule.scope === "user" ? cwd : ruleRoot;
-  for (const raw of touched) {
-    const absolute = isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw);
-    const rel = relative(base, absolute);
-    if (rel.length === 0 || rel.startsWith("..") || isAbsolute(rel)) continue;
-    const posix = toPosix(rel);
-    if (rule.matchers.some((matcher) => matcher.test(posix))) return true;
-  }
-  return false;
-}
 
 function visibleRuleDigests(agent: Agent, decision: EnterDecision): Map<string, string> {
   const visible = new Map<string, string>();
@@ -129,7 +110,7 @@ export function createRulesFeature({
       if (rules.length === 0) return decision;
       const sessionTouches = touched.get(agent.session) ?? new Set<string>();
       const eligible = rules.filter((rule) =>
-        ruleMatches(rule, sessionTouches, project.cwd, project.ruleRoot)
+        ruleMatchesTouched(rule, sessionTouches, project.cwd, project.ruleRoot)
       );
       if (eligible.length === 0) return decision;
       const visible = visibleRuleDigests(agent, decision);

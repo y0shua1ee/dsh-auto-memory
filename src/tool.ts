@@ -225,7 +225,7 @@ export function buildMemoryToolOptions({ projectFor }: { projectFor: ProjectFor 
       if (command === "view") {
         return viewToolOutput(
           store,
-          MemoryStore.parseVirtualPath(args.path ?? VIRTUAL_ROOT),
+          MemoryStore.parseVirtualPath(args.path === undefined ? VIRTUAL_ROOT : args.path),
           args.numbered === true
         );
       }
