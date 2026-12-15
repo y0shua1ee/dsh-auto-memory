@@ -520,6 +520,15 @@ export async function loadProjectSettings(
             { path: filePath, field: "memoryDir", reason: "invalid_path" },
             debugOpts
           );
+        } else if (/^[A-Za-z]:(?:[^/\\]|$)/u.test(trimmedDir)) {
+          warnings.push(
+            `Ignored "memoryDir" in ${filePath}: bare or drive-relative Windows drive paths are not allowed`
+          );
+          debugLog(
+            "project.settings_invalid",
+            { path: filePath, field: "memoryDir", reason: "unsafe_memory_dir" },
+            debugOpts
+          );
         } else if (isBlockedNetworkPath(trimmedDir)) {
           warnings.push(`Ignored "memoryDir" in ${filePath}: network paths are not allowed`);
           debugLog(

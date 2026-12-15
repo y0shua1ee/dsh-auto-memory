@@ -129,7 +129,8 @@ test("rules: DSH-only defaults, unconditional, path-scoped, post-tool step, comp
   assert.equal(first.messages.filter((message) => message.source.kind === "auto-memory").length, 1);
   const firstRules = first.messages.filter((message) => message.source.kind === "auto-rules");
   assert.equal(firstRules.length, 1);
-  assert.equal(firstRules[0].source.form, "instructions");
+  assert.equal(firstRules[0].source.form, "notice");
+  assert.equal(firstRules[0].source.summary, "Loaded 2 rules (1 user, 1 project)");
   assert.match(firstRules[0].content[0].text, /Always apply this user rule/);
   assert.match(firstRules[0].content[0].text, /Project unconditional rule/);
   assert.doesNotMatch(firstRules[0].content[0].text, /Use strict types/);
@@ -348,13 +349,216 @@ test("rules: DSH-only defaults, unconditional, path-scoped, post-tool step, comp
     maxRules: 2
   });
   const budgetAgent = fakeAgent(budgetProject);
-  const budgetStep = await budgetHandlers.get("agent/pre-step")[1](
+  const budgetPreSteps = budgetHandlers.get("agent/pre-step") ?? [];
+  assert.equal(budgetPreSteps.length, 1, "inject: false must not register memory pre-step handler");
+  const budgetStep = await budgetPreSteps[0](
     { agent: budgetAgent, messages: [], step: 1, signal: new AbortController().signal },
     async () => ({ kind: "enter", messages: [user] })
   );
   const budgetRules = budgetStep.messages.filter((message) => message.source.kind === "auto-rules");
   assert.equal(budgetRules.length, 1);
+  assert.equal(budgetRules[0].source.form, "notice");
+  assert.equal(budgetRules[0].source.summary, "Loaded 2 rules");
   assert.equal(budgetRules[0].source.rules.length, 2);
   assert.match(budgetRules[0].content[0].text, /Unconditional one/);
   assert.match(budgetRules[0].content[0].text, /Unconditional two/);
+});
+
+test("rules end-to-end: .dsh/rules.local, ruleExcludes, nestedRules, @import, HTML comment stripping, and bash/pwsh/apply_patch triggers", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
+  const plugin = await import("../lib/index.js");
+  const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
+
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-rules-e2e-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const project = join(base, "repo");
+  await mkdir(join(project, ".git"), { recursive: true });
+  await mkdir(join(project, ".dsh", "rules"), { recursive: true });
+  await mkdir(join(project, ".dsh", "rules.local"), { recursive: true });
+  await mkdir(join(project, "docs"), { recursive: true });
+  await mkdir(join(project, "packages", "api", ".dsh", "rules"), { recursive: true });
+  await mkdir(join(project, "packages", "web", ".dsh", "rules.local"), { recursive: true });
+
+  await writeFile(join(project, "docs", "shared-import.md"), "<!-- import comment -->\nIMPORTED_SHARED_CONVENTION.\n");
+  await writeFile(
+    join(project, ".dsh", "rules", "root-with-import.md"),
+    "<!-- root comment -->\nRoot rule.\n@../../docs/shared-import.md\n"
+  );
+  await writeFile(
+    join(project, ".dsh", "rules.local", "local-override.md"),
+    "LOCAL_GITIGNORED_RULE.\n"
+  );
+  await writeFile(
+    join(project, ".dsh", "rules", "exclude-from-config.md"),
+    "EXCLUDED_BY_CONFIG.\n"
+  );
+  await writeFile(
+    join(project, ".dsh", "rules", "exclude-from-project.md"),
+    "EXCLUDED_BY_PROJECT_SETTINGS.\n"
+  );
+  await writeFile(
+    join(project, "packages", "api", ".dsh", "rules", "api.md"),
+    "NESTED_API_RULE.\n"
+  );
+  await writeFile(
+    join(project, "packages", "web", ".dsh", "rules.local", "web.md"),
+    '---\npaths:\n  - "src/**/*.tsx"\n---\nNESTED_WEB_LOCAL_RULE.\n'
+  );
+  await writeFile(
+    join(project, ".dsh", "auto-memory.json"),
+    JSON.stringify({ ruleExcludes: ["**/exclude-from-project.md"] })
+  );
+
+  const makeCtx = () => {
+    const handlers = new Map();
+    const runPreStep = async (payload, next) => {
+      const chain = handlers.get("agent/pre-step") ?? [];
+      let index = 0;
+      const dispatch = async (current) => {
+        if (index >= chain.length) return next();
+        const listener = chain[index];
+        index += 1;
+        return listener(current, () => dispatch(current));
+      };
+      return dispatch(payload);
+    };
+    const ctx = {
+      systemPrompt: { section() {}, getSectionOrder() { return 2400; } },
+      tools: { register() {} },
+      on(event, handler) {
+        const chain = handlers.get(event) ?? [];
+        chain.push(handler);
+        handlers.set(event, chain);
+      },
+      workingDirectory: { async ensure() { return project; } },
+      logger: { warn() {} }
+    };
+    return { ctx, handlers, runPreStep };
+  };
+
+  const user = createUserMessage({ content: [{ type: "text", text: "go" }], source: { kind: "user" } });
+  const { ctx, handlers, runPreStep } = makeCtx();
+  plugin.apply(ctx, {
+    root: join(base, "memory"),
+    inject: false,
+    guidance: false,
+    userRuleDirs: [],
+    ruleExcludes: ["**/exclude-from-config.md"]
+  });
+
+  const surfaceLog = [];
+  const agent = fakeAgent(project, {
+    session: {
+      header: { cwd: project, delegationDepth: 0 },
+      surface: { nodes: [] },
+      eventAt(seq) {
+        return surfaceLog[seq] ? { type: "user/message", data: surfaceLog[seq] } : undefined;
+      }
+    }
+  });
+  const commit = (msgs) => {
+    for (const msg of msgs) {
+      agent.session.surface.nodes.push(surfaceLog.length);
+      surfaceLog.push(msg);
+    }
+  };
+
+  // Step 1: loads root-with-import (expanded & comments stripped) + .dsh/rules.local; skips both excluded rules & nested rules
+  const s1 = await runPreStep(
+    { agent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  const r1 = s1.messages.filter((m) => m.source.kind === "auto-rules");
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0].source.form, "notice");
+  assert.equal(r1[0].source.summary, "Loaded 2 rules");
+  assert.match(r1[0].content[0].text, /Root rule/);
+  assert.match(r1[0].content[0].text, /IMPORTED_SHARED_CONVENTION/);
+  assert.match(r1[0].content[0].text, /LOCAL_GITIGNORED_RULE/);
+  assert.doesNotMatch(r1[0].content[0].text, /root comment/);
+  assert.doesNotMatch(r1[0].content[0].text, /import comment/);
+  assert.doesNotMatch(r1[0].content[0].text, /EXCLUDED_BY_CONFIG/);
+  assert.doesNotMatch(r1[0].content[0].text, /EXCLUDED_BY_PROJECT_SETTINGS/);
+  assert.doesNotMatch(r1[0].content[0].text, /NESTED_API_RULE/);
+  assert.doesNotMatch(r1[0].content[0].text, /NESTED_WEB_LOCAL_RULE/);
+  commit(s1.messages);
+
+  const toolHandlers = handlers.get("tools/result") ?? [];
+  // Non-zero bash exit must NOT trigger nested API rule
+  for (const h of toolHandlers) {
+    h(
+      { name: "bash", arguments: { command: "cat packages/api/server.ts" }, agent, signal: new AbortController().signal },
+      { isError: false, value: { exitCode: 1, cwd: project } }
+    );
+  }
+  const s2 = await runPreStep(
+    { agent, messages: [], step: 2, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [] })
+  );
+  assert.equal(s2.messages.filter((m) => m.source.kind === "auto-rules").length, 0);
+
+  // Successful read-only bash command with cd triggers nested API rule immediately!
+  for (const h of toolHandlers) {
+    h(
+      { name: "bash", arguments: { command: "cd packages/api && head -n 5 server.ts" }, agent, signal: new AbortController().signal },
+      { isError: false, value: { exitCode: 0, cwd: project } }
+    );
+  }
+  const s3 = await runPreStep(
+    { agent, messages: [], step: 3, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [] })
+  );
+  const r3 = s3.messages.filter((m) => m.source.kind === "auto-rules");
+  assert.equal(r3.length, 1);
+  assert.equal(r3[0].source.summary, "Loaded 1 rule");
+  assert.match(r3[0].content[0].text, /NESTED_API_RULE/);
+  commit(s3.messages);
+
+  // apply_patch triggers nested .dsh/rules.local path-scoped rule
+  for (const h of toolHandlers) {
+    h(
+      {
+        name: "apply_patch",
+        arguments: { input: "*** Begin Patch\n*** Update File: packages/web/src/App.tsx\n*** End Patch\n" },
+        agent,
+        signal: new AbortController().signal
+      },
+      { isError: false, value: {} }
+    );
+  }
+  const s4 = await runPreStep(
+    { agent, messages: [], step: 4, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [] })
+  );
+  const r4 = s4.messages.filter((m) => m.source.kind === "auto-rules");
+  assert.equal(r4.length, 1);
+  assert.match(r4[0].content[0].text, /NESTED_WEB_LOCAL_RULE/);
+
+  // nestedRules: false & ruleImports: false disable both behaviors
+  const off = makeCtx();
+  plugin.apply(off.ctx, {
+    root: join(base, "memory-off"),
+    inject: false,
+    guidance: false,
+    userRuleDirs: [],
+    nestedRules: false,
+    ruleImports: false,
+    ruleExcludes: ["**/exclude-from-config.md"]
+  });
+  const offAgent = fakeAgent(project);
+  for (const h of off.handlers.get("tools/result") ?? []) {
+    h(
+      { name: "read", arguments: { file_path: "packages/api/server.ts" }, agent: offAgent, signal: new AbortController().signal },
+      { isError: false }
+    );
+  }
+  const offStep = await off.runPreStep(
+    { agent: offAgent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  const offRules = offStep.messages.filter((m) => m.source.kind === "auto-rules");
+  assert.equal(offRules.length, 1);
+  assert.doesNotMatch(offRules[0].content[0].text, /IMPORTED_SHARED_CONVENTION/);
+  assert.match(offRules[0].content[0].text, /@\.\.\/\.\.\/docs\/shared-import\.md/);
+  assert.doesNotMatch(offRules[0].content[0].text, /NESTED_API_RULE/);
 });

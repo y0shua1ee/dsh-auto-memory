@@ -56,9 +56,22 @@ test("worktree sessions share memory, ignore .claude/rules by default, and injec
   await mkdir(cwd, { recursive: true });
   await writeFile(join(worktree, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "wt")}\n`);
   await mkdir(join(worktree, ".dsh", "rules"), { recursive: true });
+  await mkdir(join(worktree, ".dsh", "rules.local"), { recursive: true });
   await writeFile(
     join(worktree, ".dsh", "rules", "ts.md"),
     '---\npaths:\n  - "src/**/*.ts"\n---\n# TypeScript\n\nUse strict types.\n'
+  );
+  await writeFile(
+    join(worktree, ".dsh", "rules.local", "local-note.md"),
+    '---\npaths:\n  - "src/**/*.ts"\n---\n# Local Worktree Rule\n\nWorktree local note.\n'
+  );
+  await writeFile(
+    join(worktree, ".dsh", "rules", "excluded.md"),
+    "MUST_BE_EXCLUDED_BY_WORKTREE_SETTINGS.\n"
+  );
+  await writeFile(
+    join(worktree, ".dsh", "auto-memory.json"),
+    JSON.stringify({ ruleExcludes: ["**/excluded.md"] })
   );
   // Legacy .claude/rules in the worktree must NOT be loaded with default projectRuleDirs.
   await mkdir(join(worktree, ".claude", "rules"), { recursive: true });
@@ -106,7 +119,10 @@ test("worktree sessions share memory, ignore .claude/rules by default, and injec
     { agent, messages: [], step: 1, signal: new AbortController().signal },
     async () => ({ kind: "enter", messages: [user] })
   );
-  assert.equal(first.messages.filter((message) => message.source.kind === "auto-memory").length, 1);
+  const memMsgs = first.messages.filter((message) => message.source.kind === "auto-memory");
+  assert.equal(memMsgs.length, 1);
+  assert.equal(memMsgs[0].source.form, "notice");
+  assert.equal(memMsgs[0].source.summary, "Recalled 1 memory (MEMORY.md)");
   assert.equal(first.messages.filter((message) => message.source.kind === "auto-rules").length, 0);
 
   // Commit step 1 messages to surface so step 2 continuation has realistic state.
@@ -128,6 +144,10 @@ test("worktree sessions share memory, ignore .claude/rules by default, and injec
   );
   const rules = second.messages.filter((message) => message.source.kind === "auto-rules");
   assert.equal(rules.length, 1);
+  assert.equal(rules[0].source.form, "notice");
+  assert.equal(rules[0].source.summary, "Loaded 2 rules");
   assert.match(rules[0].content[0].text, /Use strict types/);
+  assert.match(rules[0].content[0].text, /Worktree local note/);
+  assert.doesNotMatch(rules[0].content[0].text, /MUST_BE_EXCLUDED_BY_WORKTREE_SETTINGS/);
   assert.doesNotMatch(rules[0].content[0].text, /SHOULD_NOT_LOAD_LEGACY/);
 });

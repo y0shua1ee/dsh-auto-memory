@@ -14,13 +14,17 @@ const FRAMEWORK_AVAILABLE = APP_NODE_MODULES
   : existsSync(LOCAL_FRAMEWORK);
 
 const PURE_SRC_FILES = [
+  "debug.ts",
   "guidance.ts",
+  "markdown.ts",
   "memory-frontmatter.ts",
   "paths.ts",
+  "project-settings.ts",
   "render.ts",
   "rule-frontmatter.ts",
   "rule-glob.ts",
   "rules.ts",
+  "shell-paths.ts",
   "store.ts"
 ];
 

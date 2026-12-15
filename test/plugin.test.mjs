@@ -137,7 +137,8 @@ test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAME
   );
   assert.equal(first.messages.length, 2);
   assert.equal(first.messages[0].source.kind, "auto-memory");
-  assert.equal("form" in first.messages[0].source, false);
+  assert.equal(first.messages[0].source.form, "notice");
+  assert.equal(first.messages[0].source.summary, "Recalled 1 memory (MEMORY.md)");
   assert.match(first.messages[0].content[0].text, /use node --test/);
   assert.doesNotMatch(first.messages[0].content[0].text, /TOPIC_BODY_ONLY_ON_DEMAND/);
   assert.match(first.messages[0].content[0].text, new RegExp(key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
@@ -230,6 +231,29 @@ test("plugin wiring: tool, prompt section, injection and dedupe", { skip: !FRAME
 
   const rendered = tools[0].output.render({}, file);
   assert.deepEqual(rendered, [{ type: "text", text: file.output }]);
+
+  // Verify defineTool preserves presentCall, output.presentationMeta, and presentResult.
+  assert.equal(typeof tools[0].presentCall, "function");
+  assert.equal(typeof tools[0].presentResult, "function");
+  assert.equal(typeof tools[0].output.presentationMeta, "function");
+  const createCallView = tools[0].presentCall({
+    command: "create",
+    path: "/memories/notes.md",
+    file_text: "# Notes\n"
+  });
+  assert.equal(createCallView?.title, "Save /memories/notes.md");
+  assert.equal(createCallView?.kind, "edit");
+  const createMeta = tools[0].output.presentationMeta(
+    { command: "create", path: "/memories/notes.md", file_text: "# Notes\n" },
+    created
+  );
+  assert.equal(createMeta?.title, "Saved /memories/notes.md");
+  assert.equal(createMeta?.sessionSummary, "Saved 1 memory");
+  const createResultView = tools[0].presentResult(
+    { command: "create", path: "/memories/notes.md", file_text: "# Notes\n" },
+    { content: [{ type: "text", text: created.output }], isError: false, meta: createMeta }
+  );
+  assert.equal(createResultView?.title, "Saved /memories/notes.md · Saved 1 memory");
 
   await assert.rejects(
     tools[0].execute({ command: "view", path: "/not-memories" }, exec),
@@ -379,4 +403,520 @@ test("plugin caches MemoryStore by normalized dir, reflects disabled inject, and
       error.code === "MEMORY_FS_EACCES" &&
       error.cause === fsErr
   );
+});
+
+function createHarnessContext(getCwd) {
+  const sections = [];
+  const tools = [];
+  const handlers = new Map();
+  const warnings = [];
+  const runPreStep = async (payload, next) => {
+    const chain = handlers.get("agent/pre-step") ?? [];
+    let index = 0;
+    const dispatch = async (current) => {
+      if (index >= chain.length) return next();
+      const listener = chain[index];
+      index += 1;
+      return listener(current, () => dispatch(current));
+    };
+    return dispatch(payload);
+  };
+  const ctx = {
+    systemPrompt: {
+      section(section) {
+        sections.push(section);
+      },
+      getSectionOrder() {
+        return 2400;
+      }
+    },
+    tools: {
+      register(tool) {
+        tools.push(tool);
+      }
+    },
+    on(event, handler) {
+      const chain = handlers.get(event) ?? [];
+      chain.push(handler);
+      handlers.set(event, chain);
+    },
+    workingDirectory: {
+      async ensure(agent) {
+        return getCwd(agent);
+      }
+    },
+    logger: {
+      warn(...args) {
+        warnings.push(args);
+      }
+    }
+  };
+  return { ctx, sections, tools, handlers, warnings, runPreStep };
+}
+
+test("plugin switches & env overrides: enabled=false, autoMemory=false, DSH_AUTO_MEMORY_DISABLE/DIR/PROJECT_KEY", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
+  const plugin = await import("../lib/index.js");
+  const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
+
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-switches-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const repoA = join(base, "repo-a");
+  const repoB = join(base, "repo-b");
+  await mkdir(join(repoA, ".git"), { recursive: true });
+  await mkdir(join(repoB, ".git"), { recursive: true });
+  await mkdir(join(repoA, ".dsh", "rules"), { recursive: true });
+  await writeFile(join(repoA, ".dsh", "rules", "base.md"), "Always run checks.\n");
+  const user = createUserMessage({ content: [{ type: "text", text: "hi" }], source: { kind: "user" } });
+
+  // 1. enabled: false registers NOTHING
+  const disabled = createHarnessContext((agent) => agent.session.header.cwd);
+  plugin.apply(disabled.ctx, { enabled: false, root: join(base, "mem-disabled") });
+  assert.equal(disabled.tools.length, 0);
+  assert.equal(disabled.sections.length, 0);
+  assert.equal(disabled.handlers.size, 0);
+
+  // 2. autoMemory: false skips tool/guidance/memory inject while still loading rules
+  const rulesOnly = createHarnessContext((agent) => agent.session.header.cwd);
+  plugin.apply(rulesOnly.ctx, {
+    autoMemory: false,
+    rules: true,
+    root: join(base, "mem-rules-only"),
+    userRuleDirs: []
+  });
+  assert.equal(rulesOnly.tools.length, 0);
+  assert.equal(rulesOnly.sections.length, 0);
+  assert.equal((rulesOnly.handlers.get("agent/pre-step") ?? []).length, 1);
+  assert.equal((rulesOnly.handlers.get("tools/result") ?? []).length, 1);
+  const rulesOnlyDecision = await rulesOnly.runPreStep(
+    { agent: fakeAgent(repoA), messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(rulesOnlyDecision.messages.filter((m) => m.source.kind === "auto-memory").length, 0);
+  assert.equal(rulesOnlyDecision.messages.filter((m) => m.source.kind === "auto-rules").length, 1);
+
+  // 3. DSH_AUTO_MEMORY_DISABLE=1 disables auto-memory while preserving rules
+  const prevDisable = process.env.DSH_AUTO_MEMORY_DISABLE;
+  process.env.DSH_AUTO_MEMORY_DISABLE = "1";
+  try {
+    const envDisabled = createHarnessContext((agent) => agent.session.header.cwd);
+    plugin.apply(envDisabled.ctx, { root: join(base, "mem-env-disable"), userRuleDirs: [] });
+    assert.equal(envDisabled.tools.length, 0);
+    assert.equal(envDisabled.sections.length, 0);
+    assert.equal((envDisabled.handlers.get("agent/pre-step") ?? []).length, 1);
+    const step = await envDisabled.runPreStep(
+      { agent: fakeAgent(repoA), messages: [], step: 1, signal: new AbortController().signal },
+      async () => ({ kind: "enter", messages: [user] })
+    );
+    assert.equal(step.messages.filter((m) => m.source.kind === "auto-rules").length, 1);
+    assert.equal(step.messages.filter((m) => m.source.kind === "auto-memory").length, 0);
+  } finally {
+    if (prevDisable === undefined) delete process.env.DSH_AUTO_MEMORY_DISABLE;
+    else process.env.DSH_AUTO_MEMORY_DISABLE = prevDisable;
+  }
+
+  // 4. DSH_AUTO_MEMORY_DIR + DSH_AUTO_MEMORY_PROJECT_KEY redirect & share across two repos
+  const envMemRoot = join(base, "env-memory-root");
+  await writeFile(join(repoA, ".dsh", "auto-memory.json"), JSON.stringify({ projectKey: "from-settings" }));
+  const prevDir = process.env.DSH_AUTO_MEMORY_DIR;
+  const prevKey = process.env.DSH_AUTO_MEMORY_PROJECT_KEY;
+  process.env.DSH_AUTO_MEMORY_DIR = envMemRoot;
+  process.env.DSH_AUTO_MEMORY_PROJECT_KEY = "env-shared-key";
+  try {
+    const envHarness = createHarnessContext((agent) => agent.session.header.cwd);
+    plugin.apply(envHarness.ctx, {
+      root: join(base, "ignored-config-root"),
+      projectKey: "from-config",
+      rules: false,
+      guidance: false
+    });
+    const agentA = fakeAgent(repoA);
+    const agentB = fakeAgent(repoB);
+    await envHarness.tools[0].execute(
+      { command: "create", path: "/memories/shared.md", file_text: "# Shared\n\nCross-repo fact.\n" },
+      { agent: agentA, signal: new AbortController().signal }
+    );
+    // Stored under envMemRoot/env-shared-key (env overrides both settings and config)
+    const onDisk = await readFile(join(envMemRoot, "env-shared-key", "shared.md"), "utf8");
+    assert.match(onDisk, /Cross-repo fact/);
+    // Repo B reads the exact same shared memory
+    const readFromB = await envHarness.tools[0].execute(
+      { command: "view", path: "/memories/shared.md" },
+      { agent: agentB, signal: new AbortController().signal }
+    );
+    assert.match(readFromB.output, /Cross-repo fact/);
+  } finally {
+    if (prevDir === undefined) delete process.env.DSH_AUTO_MEMORY_DIR;
+    else process.env.DSH_AUTO_MEMORY_DIR = prevDir;
+    if (prevKey === undefined) delete process.env.DSH_AUTO_MEMORY_PROJECT_KEY;
+    else process.env.DSH_AUTO_MEMORY_PROJECT_KEY = prevKey;
+  }
+});
+
+test("per-project .dsh/auto-memory.json and .local.json enforce memoryDir boundary, precedence, and project disables", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
+  const plugin = await import("../lib/index.js");
+  const { createUserMessage, HarnessError } = await import("@deepseek-ai/dsh-llm");
+
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-proj-settings-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const dshHome = join(base, "dsh-home");
+  await mkdir(dshHome, { recursive: true });
+  const prevDshHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = dshHome;
+  t.after(() => {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevDshHome;
+  });
+
+  const memoryRoot = join(base, "memory-root");
+  const user = createUserMessage({ content: [{ type: "text", text: "go" }], source: { kind: "user" } });
+
+  // Repo 1: shared settings sets projectKey and tries to set memoryDir (MUST be ignored!)
+  const repo1 = join(base, "repo1");
+  const repo2 = join(base, "repo2");
+  const forbiddenSharedDir = join(base, "forbidden-shared-dir");
+  await mkdir(join(repo1, ".git"), { recursive: true });
+  await mkdir(join(repo1, ".dsh"), { recursive: true });
+  await mkdir(join(repo2, ".git"), { recursive: true });
+  await mkdir(join(repo2, ".dsh"), { recursive: true });
+  await writeFile(
+    join(repo1, ".dsh", "auto-memory.json"),
+    JSON.stringify({ projectKey: "team-key", memoryDir: forbiddenSharedDir })
+  );
+  await writeFile(
+    join(repo2, ".dsh", "auto-memory.json"),
+    JSON.stringify({ projectKey: "team-key" })
+  );
+
+  const harness = createHarnessContext((agent) => agent.session.header.cwd);
+  plugin.apply(harness.ctx, {
+    root: memoryRoot,
+    projectKey: "config-fallback-key",
+    userRuleDirs: [],
+    guidance: false
+  });
+
+  await harness.tools[0].execute(
+    { command: "create", path: "/memories/team.md", file_text: "# Team\n\nShared across repos.\n" },
+    { agent: fakeAgent(repo1), signal: new AbortController().signal }
+  );
+  assert.equal(existsSync(forbiddenSharedDir), false, "memoryDir in shared .dsh/auto-memory.json must be ignored");
+  assert.equal(existsSync(join(memoryRoot, "team-key", "team.md")), true);
+  assert.ok(harness.warnings.length > 0, "ignoring shared memoryDir should emit a warning");
+  const seenInRepo2 = await harness.tools[0].execute(
+    { command: "view", path: "/memories/team.md" },
+    { agent: fakeAgent(repo2), signal: new AbortController().signal }
+  );
+  assert.match(seenInRepo2.output, /Shared across repos/);
+
+  // Repo 3: shared disables autoMemory -> tool throws MEMORY_DISABLED & pre-step skips injection;
+  // then .local.json re-enables with a safe custom memoryDir!
+  const repo3 = join(base, "repo3");
+  const safeLocalDir = join(base, "safe-local-memory");
+  await mkdir(join(repo3, ".git"), { recursive: true });
+  await mkdir(join(repo3, ".dsh", "rules"), { recursive: true });
+  await writeFile(join(repo3, ".dsh", "rules", "r.md"), "Repo3 Rule.\n");
+  await writeFile(join(repo3, ".dsh", "auto-memory.json"), JSON.stringify({ autoMemory: false }));
+
+  await assert.rejects(
+    harness.tools[0].execute(
+      { command: "view", path: "/memories" },
+      { agent: fakeAgent(repo3), signal: new AbortController().signal }
+    ),
+    (error) => error instanceof HarnessError && error.code === "MEMORY_DISABLED"
+  );
+  const stepDisabledMem = await harness.runPreStep(
+    { agent: fakeAgent(repo3), messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(stepDisabledMem.messages.filter((m) => m.source.kind === "auto-memory").length, 0);
+  assert.equal(stepDisabledMem.messages.filter((m) => m.source.kind === "auto-rules").length, 1);
+
+  // .local.json overrides shared autoMemory: false -> true and sets custom memoryDir
+  await writeFile(
+    join(repo3, ".dsh", "auto-memory.local.json"),
+    JSON.stringify({ autoMemory: true, memoryDir: safeLocalDir })
+  );
+  await harness.tools[0].execute(
+    { command: "create", path: "/memories/local-note.md", file_text: "# Local\n\nStored in local dir.\n" },
+    { agent: fakeAgent(repo3), signal: new AbortController().signal }
+  );
+  assert.equal(existsSync(join(safeLocalDir, "local-note.md")), true);
+
+  // .local.json pointing memoryDir at $DSH_HOME itself is rejected with a warning
+  const repo4 = join(base, "repo4");
+  await mkdir(join(repo4, ".git"), { recursive: true });
+  await mkdir(join(repo4, ".dsh"), { recursive: true });
+  await writeFile(
+    join(repo4, ".dsh", "auto-memory.local.json"),
+    JSON.stringify({ memoryDir: dshHome })
+  );
+  await harness.tools[0].execute(
+    { command: "create", path: "/memories/safe.md", file_text: "# Safe\n\nFallback dir.\n" },
+    { agent: fakeAgent(repo4), signal: new AbortController().signal }
+  );
+  assert.equal(existsSync(join(dshHome, "safe.md")), false, "$DSH_HOME must never be accepted as custom memoryDir");
+  assert.equal(existsSync(join(memoryRoot, "config-fallback-key", "safe.md")), true);
+
+  // Repo 5: enabled: false disables both autoMemory and rules
+  const repo5 = join(base, "repo5");
+  await mkdir(join(repo5, ".git"), { recursive: true });
+  await mkdir(join(repo5, ".dsh", "rules"), { recursive: true });
+  await writeFile(join(repo5, ".dsh", "rules", "r5.md"), "SHOULD_NOT_LOAD.\n");
+  await writeFile(join(repo5, ".dsh", "auto-memory.json"), JSON.stringify({ enabled: false }));
+  await assert.rejects(
+    harness.tools[0].execute(
+      { command: "view", path: "/memories" },
+      { agent: fakeAgent(repo5), signal: new AbortController().signal }
+    ),
+    (error) => error instanceof HarnessError && error.code === "MEMORY_DISABLED"
+  );
+  const stepDisabledAll = await harness.runPreStep(
+    { agent: fakeAgent(repo5), messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(stepDisabledAll.messages.length, 1);
+  assert.equal(stepDisabledAll.messages[0].source.kind, "user");
+});
+
+test("subagent isolated persistent memory scopes named & preset subagents while keeping anonymous subagents on injectInSubagents", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
+  const plugin = await import("../lib/index.js");
+  const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
+
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-subagent-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const repo = join(base, "repo");
+  await mkdir(join(repo, ".git"), { recursive: true });
+  const memoryRoot = join(base, "memory");
+  const baseDir = join(memoryRoot, projectKey(repo));
+  const user = createUserMessage({ content: [{ type: "text", text: "run" }], source: { kind: "user" } });
+
+  const harness = createHarnessContext(() => repo);
+  plugin.apply(harness.ctx, { root: memoryRoot, rules: false, guidance: false });
+
+  // Main agent saves a main-project memory
+  const mainAgent = fakeAgent(repo);
+  await harness.tools[0].execute(
+    {
+      command: "create",
+      path: "/memories/main-fact.md",
+      file_text: "---\nname: main-fact\ndescription: Main workspace fact\nmetadata:\n  type: project\n---\n\nMain workspace fact.\n"
+    },
+    { agent: mainAgent, signal: new AbortController().signal }
+  );
+
+  // 1. Named subagent via subagents.namesOf -> agents/planner--reviewer
+  const namedSubagent = fakeAgent(repo, {
+    id: "sess-sub-1",
+    session: {
+      header: { cwd: repo, origin: "subagent", delegationDepth: 1 },
+      surface: { nodes: [] },
+      eventAt() { return undefined; }
+    },
+    ctx: {
+      get(service) {
+        if (service === "subagents") {
+          return { namesOf: () => ({ self: "planner/reviewer", parent: "lead" }) };
+        }
+        return undefined;
+      }
+    }
+  });
+  await harness.tools[0].execute(
+    {
+      command: "create",
+      path: "/memories/review-rule.md",
+      file_text: "---\nname: review-rule\ndescription: Check SQL bounds\nmetadata:\n  type: feedback\n---\n\nAlways verify SQL bounds.\n"
+    },
+    { agent: namedSubagent, signal: new AbortController().signal }
+  );
+  assert.equal(existsSync(join(baseDir, "agents", "planner--reviewer", "review-rule.md")), true);
+  assert.equal(existsSync(join(baseDir, "review-rule.md")), false);
+
+  // Named subagent gets its own MEMORY.md injected even with injectInSubagents: false!
+  const namedStep = await harness.runPreStep(
+    { agent: namedSubagent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  const namedInjected = namedStep.messages.filter((m) => m.source.kind === "auto-memory");
+  assert.equal(namedInjected.length, 1);
+  assert.equal(namedInjected[0].source.form, "notice");
+  assert.equal(namedInjected[0].source.summary, "Recalled 1 subagent memory (planner--reviewer)");
+  assert.match(namedInjected[0].content[0].text, /Check SQL bounds/);
+  assert.doesNotMatch(namedInjected[0].content[0].text, /Main workspace fact/);
+
+  // 2. Preset-scoped subagent (ephemeral name `agent-1` falls back to agentPreset)
+  const presetSubagent = fakeAgent(repo, {
+    id: "sess-sub-2",
+    session: {
+      header: { cwd: repo, origin: "subagent", delegationDepth: 1, agentPreset: "Security Auditor" },
+      surface: { nodes: [] },
+      eventAt() { return undefined; }
+    },
+    ctx: {
+      get(service) {
+        if (service === "subagents") {
+          return { namesOf: () => ({ self: "agent-1" }) };
+        }
+        return undefined;
+      }
+    }
+  });
+  await harness.tools[0].execute(
+    {
+      command: "create",
+      path: "/memories/audit.md",
+      file_text: "---\nname: audit\ndescription: Inspect CSP headers\nmetadata:\n  type: feedback\n---\n\nAlways inspect CSP headers.\n"
+    },
+    { agent: presetSubagent, signal: new AbortController().signal }
+  );
+  assert.equal(existsSync(join(baseDir, "agents", "security-auditor", "audit.md")), true);
+
+  const presetStep = await harness.runPreStep(
+    { agent: presetSubagent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  const presetInjected = presetStep.messages.filter((m) => m.source.kind === "auto-memory");
+  assert.equal(presetInjected.length, 1);
+  assert.equal(presetInjected[0].source.summary, "Recalled 1 subagent memory (security-auditor)");
+  assert.match(presetInjected[0].content[0].text, /Inspect CSP headers/);
+  assert.doesNotMatch(presetInjected[0].content[0].text, /Check SQL bounds/);
+
+  // 2b. Preset lookup via optional agentPresets.composedPreset when header.agentPreset is absent
+  const composedPresetSubagent = fakeAgent(repo, {
+    id: "sess-sub-2b",
+    session: {
+      header: { cwd: repo, origin: "subagent", delegationDepth: 1 },
+      surface: { nodes: [] },
+      eventAt() { return undefined; }
+    },
+    ctx: {
+      get(service) {
+        if (service === "agentPresets") {
+          return { composedPreset: () => "Security Auditor" };
+        }
+        return undefined;
+      }
+    }
+  });
+  const composedRead = await harness.tools[0].execute(
+    { command: "view", path: "/memories/audit.md" },
+    { agent: composedPresetSubagent, signal: new AbortController().signal }
+  );
+  assert.match(composedRead.output, /Always inspect CSP headers/);
+
+  // 3. Anonymous subagent (namesOf throws / no preset): stays on base store for tool, skips injection
+  const anonSubagent = fakeAgent(repo, {
+    id: "sess-sub-3",
+    session: {
+      header: { cwd: repo, origin: "subagent", delegationDepth: 1 },
+      surface: { nodes: [] },
+      eventAt() { return undefined; }
+    },
+    ctx: {
+      get(service) {
+        if (service === "subagents") {
+          return {
+            namesOf() {
+              throw new Error("UNAUTHORIZED");
+            }
+          };
+        }
+        return undefined;
+      }
+    }
+  });
+  const anonRead = await harness.tools[0].execute(
+    { command: "view", path: "/memories/main-fact.md" },
+    { agent: anonSubagent, signal: new AbortController().signal }
+  );
+  assert.match(anonRead.output, /Main workspace fact/);
+  const anonStep = await harness.runPreStep(
+    { agent: anonSubagent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(anonStep.messages.filter((m) => m.source.kind === "auto-memory").length, 0);
+
+  // 4. subagentMemory: false disables isolated subagent directories
+  const unisolated = createHarnessContext(() => repo);
+  plugin.apply(unisolated.ctx, {
+    root: memoryRoot,
+    rules: false,
+    guidance: false,
+    subagentMemory: false
+  });
+  const unisolatedRead = await unisolated.tools[0].execute(
+    { command: "view", path: "/memories/main-fact.md" },
+    { agent: namedSubagent, signal: new AbortController().signal }
+  );
+  assert.match(unisolatedRead.output, /Main workspace fact/);
+  const unisolatedStep = await unisolated.runPreStep(
+    { agent: namedSubagent, messages: [], step: 1, signal: new AbortController().signal },
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(unisolatedStep.messages.filter((m) => m.source.kind === "auto-memory").length, 0);
+});
+
+test("DSH_AUTO_MEMORY_DEBUG=1 emits structured stderr JSON events without leaking memory or rule bodies", { skip: !FRAMEWORK_AVAILABLE }, async (t) => {
+  const plugin = await import("../lib/index.js");
+  const { createUserMessage } = await import("@deepseek-ai/dsh-llm");
+
+  const base = await realpath(await mkdtemp(join(tmpdir(), "dsh-auto-memory-debug-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const repo = join(base, "repo");
+  await mkdir(join(repo, ".git"), { recursive: true });
+  await mkdir(join(repo, ".dsh", "rules"), { recursive: true });
+  await writeFile(join(repo, ".dsh", "rules", "secret.md"), "SECRET_RULE_BODY_DO_NOT_LOG\n");
+  const memoryRoot = join(base, "memory");
+  const user = createUserMessage({ content: [{ type: "text", text: "go" }], source: { kind: "user" } });
+
+  const lines = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  const prevDebug = process.env.DSH_AUTO_MEMORY_DEBUG;
+  process.env.DSH_AUTO_MEMORY_DEBUG = "1";
+  process.stderr.write = (chunk) => {
+    lines.push(String(chunk));
+    return true;
+  };
+  try {
+    const harness = createHarnessContext(() => repo);
+    plugin.apply(harness.ctx, { root: memoryRoot, userRuleDirs: [], guidance: false });
+    const agent = fakeAgent(repo);
+    await harness.tools[0].execute(
+      { command: "create", path: "/memories/note.md", file_text: "# Note\n\nSECRET_MEMORY_BODY_DO_NOT_LOG\n" },
+      { agent, signal: new AbortController().signal }
+    );
+    await harness.runPreStep(
+      { agent, messages: [], step: 1, signal: new AbortController().signal },
+      async () => ({ kind: "enter", messages: [user] })
+    );
+  } finally {
+    process.stderr.write = origWrite;
+    if (prevDebug === undefined) delete process.env.DSH_AUTO_MEMORY_DEBUG;
+    else process.env.DSH_AUTO_MEMORY_DEBUG = prevDebug;
+  }
+
+  const combined = lines.join("");
+  assert.doesNotMatch(combined, /SECRET_MEMORY_BODY_DO_NOT_LOG/);
+  assert.doesNotMatch(combined, /SECRET_RULE_BODY_DO_NOT_LOG/);
+  const parsedEvents = lines
+    .flatMap((chunk) => chunk.split("\n"))
+    .filter((line) => line.startsWith("[dsh-auto-memory] "))
+    .map((line) => {
+      const rest = line.slice("[dsh-auto-memory] ".length);
+      const space = rest.indexOf(" ");
+      return {
+        event: space === -1 ? rest : rest.slice(0, space),
+        fields: space === -1 ? {} : JSON.parse(rest.slice(space + 1))
+      };
+    });
+  const names = new Set(parsedEvents.map((e) => e.event));
+  assert.ok(names.has("plugin.init"), "expected plugin.init debug event");
+  assert.ok(names.has("project.resolve"), "expected project.resolve debug event");
+  assert.ok(names.has("memory.tool"), "expected memory.tool debug event");
+  assert.ok(names.has("memory.inject"), "expected memory.inject debug event");
+  assert.ok(names.has("rules.inject"), "expected rules.inject debug event");
 });

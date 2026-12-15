@@ -54,3 +54,44 @@ export declare function displayPath(path: string): string;
  * Compute the memory directory for one project.
  */
 export declare function memoryDirectory(memoryRoot: string, key: string): string;
+/**
+ * Normalize a subagent name, slash-separated subagent path, or preset ID into
+ * one safe lowercase kebab-case filesystem directory segment (`[a-z0-9-]`).
+ *
+ * Slash-separated paths (such as `"planner/reviewer"`) join sanitized segments
+ * with `"--"` (`"planner--reviewer"`). Returns `undefined` for empty inputs,
+ * NUL bytes, the root `"lead"` sentinel, ephemeral numbered names
+ * (`agent-1`, ...), UUIDs, path-traversal segments (`.` / `..`), or Windows
+ * reserved device names. Slugs over 64 characters are truncated with a
+ * deterministic 8-hex SHA-256 suffix so total length stays `<= 64`.
+ */
+export declare function sanitizeSubagentScope(raw: string): string | undefined;
+/**
+ * Compute the isolated memory directory for a single subagent scope beneath
+ * `baseMemoryDir` (`<baseMemoryDir>/agents/<safeScope>`).
+ *
+ * Throws `TypeError` when `baseMemoryDir` is empty/contains NUL or when
+ * `scope` is rejected by `sanitizeSubagentScope`.
+ */
+export declare function subagentMemoryDir(baseMemoryDir: string, scope: string): string;
+export interface ResolveProjectMemoryDirOptions {
+    memoryRoot: string;
+    projectRoot: string;
+    projectKeyOverride?: string;
+    customMemoryDir?: string;
+}
+export interface ResolvedProjectMemoryDir {
+    dir: string;
+    key: string;
+}
+/**
+ * Resolve the effective project memory directory and project key.
+ *
+ * Precedence:
+ * 1. Non-empty `customMemoryDir` -> `dir = resolve(customMemoryDir)` and
+ *    `key = projectKeyOverride || projectKey(projectRoot)`.
+ * 2. Non-empty `projectKeyOverride` -> `dir = join(memoryRoot, projectKeyOverride)`
+ *    and `key = projectKeyOverride`.
+ * 3. Default -> `key = projectKey(projectRoot)` and `dir = join(memoryRoot, key)`.
+ */
+export declare function resolveProjectMemoryDir(options: ResolveProjectMemoryDirOptions): ResolvedProjectMemoryDir;

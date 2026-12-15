@@ -6,6 +6,8 @@ export interface GuidanceOptions {
     userRuleDirs?: readonly string[];
     resolvedUserRuleDirs?: readonly string[];
     projectRuleDirs?: readonly string[];
+    subagentMemory?: boolean;
+    nestedRules?: boolean;
 }
 /**
  * Build the stable system-prompt section that teaches the memory workflow.

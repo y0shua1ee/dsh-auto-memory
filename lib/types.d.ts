@@ -21,21 +21,45 @@ export interface RuleRef {
  * `MessageSourceMap` is merge-extensible by design; declaring the plugin's own
  * kinds gives the injected messages a real type without pretending they are
  * one of the built-in producer kinds.
+ *
+ * Carrying `form: "notice"` with a one-line `summary` enables DSH chat UIs
+ * (`ContextInjectionRow`) to display a collapsed summary while keeping legacy
+ * opaque snapshots (omitting `form`) backwards-compatible.
  */
-export interface AutoMemorySource {
+export type AutoMemorySource = {
     readonly kind: "auto-memory";
     readonly form?: never;
+    readonly summary?: never;
     readonly projectKey: string;
     readonly digest: string;
     readonly baseline: boolean;
-}
-/** Source metadata for one injected batch of workspace rules. */
-export interface AutoRulesSource {
+} | {
+    readonly kind: "auto-memory";
+    readonly form: "notice";
+    readonly summary: string;
+    readonly projectKey: string;
+    readonly digest: string;
+    readonly baseline: boolean;
+};
+/**
+ * Source metadata for one injected batch of workspace rules.
+ *
+ * Supports `"instructions"` (default/legacy form) as well as `"notice"` with a
+ * one-line `summary` for collapsed chat UI rows.
+ */
+export type AutoRulesSource = {
     readonly kind: "auto-rules";
     readonly form: "instructions";
+    readonly summary?: string;
     readonly digest: string;
     readonly rules: readonly RuleRef[];
-}
+} | {
+    readonly kind: "auto-rules";
+    readonly form: "notice";
+    readonly summary: string;
+    readonly digest: string;
+    readonly rules: readonly RuleRef[];
+};
 declare module "@deepseek-ai/dsh-llm/message" {
     interface MessageSourceMap {
         "auto-memory": AutoMemorySource;

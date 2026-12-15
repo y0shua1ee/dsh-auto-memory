@@ -6,7 +6,10 @@
 # resolve relative to the project root.
 - id: dsh-auto-memory
   config:
+    enabled: true
+    autoMemory: true
     root: "auto-memory"
+    projectKey: ""
     maxIndexBytes: 25600
     maxIndexLines: 200
     maxFileBytes: 65536
@@ -14,10 +17,14 @@
     projectRootMarkers: [".git"]
     inject: true
     injectInSubagents: false
+    subagentMemory: true
     guidance: true
     rules: true
     userRuleDirs: ["rules"]
-    projectRuleDirs: [".dsh/rules"]
+    projectRuleDirs: [".dsh/rules", ".dsh/rules.local"]
+    ruleExcludes: []
+    nestedRules: true
+    ruleImports: true
     maxRuleBytes: 65536
     maxRulesBytes: 131072
     maxRules: 100

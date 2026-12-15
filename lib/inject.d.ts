@@ -11,6 +11,10 @@ export interface InjectionProject {
     cwd: string;
     projectRoot: string;
     ruleRoot: string;
+    scope?: string;
+    autoMemoryEnabled?: boolean;
+    rulesEnabled?: boolean;
+    ruleExcludes?: readonly string[];
 }
 export type ProjectFor = (agent: Agent, signal?: AbortSignal) => Promise<InjectionProject>;
 /**
@@ -19,7 +23,17 @@ export type ProjectFor = (agent: Agent, signal?: AbortSignal) => Promise<Injecti
  * context and is not worth injecting.
  */
 export declare function hasIndexEntries(content: string): boolean;
+/**
+ * Determine whether `agent` is a delegated subagent.
+ *
+ * Checks both durable session header metadata (`origin === "subagent"` and
+ * `delegationDepth > 0`) and the runtime `agent.options.subagentDepth` floor.
+ * Never treats `parentSession` alone as proof of a subagent, and leaves other
+ * non-subagent origins (such as `"side"` or `"rewind"`) as top-level agents.
+ */
 export declare function isSubagent(agent: Agent): boolean;
+/** Alias for `isSubagent` matching DSH subagent detection semantics. */
+export declare const isSubagentAgent: typeof isSubagent;
 export declare function enterWithMessage(agent: Agent, messages: UserMessage[], decision: EnterDecision, message: UserMessage, isManaged: (candidate: UserMessage) => boolean, step?: number): PreStepDecision;
 /**
  * Create the `agent/pre-step` listener that injects the project index.

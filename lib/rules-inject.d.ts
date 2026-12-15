@@ -1,5 +1,5 @@
-import type { ProjectFor } from "./inject.js";
 import type { ResolvedConfig } from "./config.js";
+import type { ProjectFor } from "./inject.js";
 import type { Logger, PreStepHandler, ToolExecEvent, ToolResultEvent } from "./types.js";
 /**
  * Register rule injection and file-touch tracking.

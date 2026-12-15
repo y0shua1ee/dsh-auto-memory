@@ -946,6 +946,56 @@ test("RuleIndex ruleExcludes matches logical paths, canonical symlink realpaths,
   });
   assert.equal(third.rules.some((rule) => rule.path === ".dsh/rules/keep.md"), false);
   assert.equal(third.rules.some((rule) => rule.path === ".dsh/rules/call-drop.md"), true);
+
+  // Backslash tilde patterns (`~\\.dsh\\rules\\...`) and Windows drive backslash paths match cleanly.
+  const fakeHome = join(base, "win-tilde-home");
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+  });
+  const tildeUserDir = join(fakeHome, ".dsh", "rules");
+  await mkdir(tildeUserDir, { recursive: true });
+  await writeFile(join(tildeUserDir, "skip-win-tilde.md"), "Skip me\n");
+  await writeFile(join(tildeUserDir, "keep-win-tilde.md"), "Keep me\n");
+
+  const tildeIndex = new RuleIndex({
+    userRuleDirs: [tildeUserDir],
+    projectRuleDirs: [".dsh/rules"],
+    maxRuleBytes: 4096,
+    maxRules: 20,
+    maxRulesBytes: 32768
+  });
+  const winExcludes = ["~\\.dsh\\rules\\skip-win-tilde.md"];
+  if (process.platform === "win32") {
+    winExcludes.push(join(projectRules, "call-drop.md"));
+  }
+  const tildeResult = await tildeIndex.collect({
+    cwd: project,
+    projectRoot: project,
+    ruleExcludes: winExcludes
+  });
+  assert.equal(
+    tildeResult.rules.some((rule) => rule.path.endsWith("skip-win-tilde.md")),
+    false,
+    "tilde backslash exclude pattern must match normalized user rule path"
+  );
+  assert.equal(
+    tildeResult.rules.some((rule) => rule.path.endsWith("keep-win-tilde.md")),
+    true
+  );
+  if (process.platform === "win32") {
+    assert.equal(
+      tildeResult.rules.some((rule) => rule.path === ".dsh/rules/call-drop.md"),
+      false,
+      "Windows drive-letter backslash exclude pattern must match"
+    );
+  }
 });
 
 test("RuleIndex lazily loads nested subdirectory rules in order, scopes paths to ruleRoot, and honors nestedRules=false", async (t) => {
@@ -1201,7 +1251,7 @@ test("RuleIndex expands @path/to/import directives with escaped spaces, punctuat
   await writeFile(binaryDoc, Buffer.from([0x41, 0x00, 0x42]));
   await writeFile(
     join(userRules, "user-main.md"),
-    `# User Main\nHome: @~/shared-guides/home-guide.md\nAbs: @${absUserDoc}\nBin: @${binaryDoc}\n`
+    `# User Main\nHome: @~/shared-guides/home-guide.md\nAbs: @${absUserDoc.replaceAll(" ", "\\ ")}\nBin: @${binaryDoc.replaceAll(" ", "\\ ")}\n`
   );
 
   const { entries, debug } = createDebugCollector();
@@ -1416,8 +1466,8 @@ test("RuleIndex handles nested imports, empty-after-strip import cache invalidat
     )
   );
 
-  // Editing the comment-only imported file invalidates the cached skip and loads the rule!
-  await writeFile(commentImport, "Now has real content!\n");
+  // Editing the comment-only imported file (with a different byte size) invalidates the cached skip and loads the rule!
+  await writeFile(commentImport, "Now has real updated content!\n");
   const second = await index.collect({
     cwd: project,
     projectRoot: project,
@@ -1427,7 +1477,7 @@ test("RuleIndex handles nested imports, empty-after-strip import cache invalidat
     (r) => r.path === "packages/alpha/.dsh/rules/only-comment-import.md"
   );
   assert.ok(revived);
-  assert.match(revived.body, /Now has real content!/);
+  assert.match(revived.body, /Now has real updated content!/);
 });
 
 test("RuleIndex enforces 4 MiB source size cap with warning + debugLog for rules and imports", async (t) => {

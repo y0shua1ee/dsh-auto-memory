@@ -73,12 +73,20 @@ function payload(agent, overrides = {}) {
 
 const enter = async () => ({ kind: "enter", messages: [] });
 
-test("isSubagent treats a session without a header as a top-level agent", { skip }, async () => {
-  const { isSubagent } = await load();
+test("isSubagent checks origin, delegationDepth, and runtime subagentDepth without misclassifying parentSession or side/rewind", { skip }, async () => {
+  const { isSubagent, isSubagentAgent } = await load();
+  assert.equal(isSubagentAgent, isSubagent);
   assert.equal(isSubagent(agentWith()), false);
   assert.equal(isSubagent(agentWith({ header: null })), false);
+  assert.equal(isSubagent(agentWith({ header: { parentSession: "parent-123" } })), false);
+  assert.equal(isSubagent(agentWith({ header: { origin: "side" } })), false);
+  assert.equal(isSubagent(agentWith({ header: { origin: "rewind" } })), false);
   assert.equal(isSubagent(agentWith({ header: { origin: "subagent" } })), true);
   assert.equal(isSubagent(agentWith({ header: { delegationDepth: 1 } })), true);
+  const runtimeSub = Object.assign(agentWith({ header: { delegationDepth: 0 } }), {
+    options: { subagentDepth: 1 }
+  });
+  assert.equal(isSubagent(runtimeSub), true);
 });
 
 test("memory injection tolerates a missing header and messages without a source", { skip }, async (t) => {
@@ -210,6 +218,8 @@ test("memory injection handles A -> B -> A reversions and cleared-index override
   const s5 = await handler(payload(agent, { step: 5 }), async () => ({ kind: "enter", messages: [user] }));
   const cleared = s5.messages.find((m) => m.source?.kind === "auto-memory");
   assert.ok(cleared, "emptying an injected index must emit a cleared-index override snapshot");
+  assert.equal(cleared.source.form, "notice");
+  assert.equal(cleared.source.summary, "Cleared memory index");
   assert.match(cleared.content[0].text, /cleared/i);
   assert.match(cleared.content[0].text, /\(empty index\)/);
   assert.notEqual(cleared.source.digest, msgA1.source.digest);
@@ -564,4 +574,188 @@ test("rule injection scans digests chronologically, injects immediately post-too
     0,
     "cross-scope user rule triggered on step 2 must not overflow maxRulesBytes on top of already-visible project rule"
   );
+});
+
+test("memory and rules pre-step honor per-project disable, subagent isolated scope, notice summaries, and expanded tool triggers", { skip }, async (t) => {
+  const { resolveConfig, createPreStepHandler, createRulesFeature, createUserMessage } = await load();
+  const base = await mkdtemp(join(tmpdir(), "dsh-auto-memory-guards-p1p2-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+
+  const user = createUserMessage({ content: [{ type: "text", text: "go" }], source: { kind: "user" } });
+  const config = resolveConfig({ root: join(base, "memory"), rules: false });
+
+  // 1. Per-project autoMemoryEnabled: false skips memory injection
+  const disabledHandler = createPreStepHandler({
+    projectFor: async () => ({
+      key: "k",
+      dirLabel: "/memories",
+      store: {
+        async index() {
+          throw new Error("store.index must not be called when autoMemoryEnabled is false");
+        }
+      },
+      cwd: base,
+      projectRoot: base,
+      ruleRoot: base,
+      autoMemoryEnabled: false
+    }),
+    config
+  });
+  const disabledDecision = await disabledHandler(
+    payload(agentWith({ nextStep: [] }), { step: 1 }),
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  assert.equal(disabledDecision.messages.length, 1);
+  assert.equal(disabledDecision.messages[0].source.kind, "user");
+
+  // 2. Scoped subagent injects isolated MEMORY.md even when injectInSubagents is false
+  let subContent = {
+    exists: true,
+    content: "# Memory\n\n<!-- hidden comment -->\n- [Check](check.md) — review API contracts.\n",
+    truncated: false
+  };
+  const scopedHandler = createPreStepHandler({
+    projectFor: async () => ({
+      key: "k",
+      dirLabel: "~/.dsh/auto-memory/--k--/agents/reviewer",
+      store: { async index() { return subContent; } },
+      cwd: base,
+      projectRoot: base,
+      ruleRoot: base,
+      scope: "reviewer",
+      autoMemoryEnabled: true
+    }),
+    config
+  });
+  const subSurface = [];
+  const subAgent = agentWith({ header: { origin: "subagent", delegationDepth: 1 }, nextStep: [] });
+  subAgent.session.surface = { nodes: [] };
+  subAgent.session.eventAt = (seq) => (subSurface[seq] ? { type: "user/message", data: subSurface[seq] } : undefined);
+
+  const sub1 = await scopedHandler(
+    payload(subAgent, { step: 1 }),
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  const subMsg = sub1.messages.find((m) => m.source?.kind === "auto-memory");
+  assert.ok(subMsg);
+  assert.equal(subMsg.source.form, "notice");
+  assert.equal(subMsg.source.summary, "Recalled 1 subagent memory (reviewer)");
+  assert.match(subMsg.content[0].text, /subagent reviewer/);
+  assert.doesNotMatch(subMsg.content[0].text, /hidden comment/);
+  for (const m of sub1.messages) {
+    subAgent.session.surface.nodes.push(subSurface.length);
+    subSurface.push(m);
+  }
+
+  subContent = { exists: false };
+  const sub2 = await scopedHandler(
+    payload(subAgent, { step: 2 }),
+    async () => ({ kind: "enter", messages: [user] })
+  );
+  const subCleared = sub2.messages.find((m) => m.source?.kind === "auto-memory");
+  assert.ok(subCleared);
+  assert.equal(subCleared.source.form, "notice");
+  assert.equal(subCleared.source.summary, "Cleared subagent memory index (reviewer)");
+
+  // 3. Rules: per-project disable + bash/pwsh/apply_patch/read_image/str_replace_editor triggers + notice summary
+  const proj = join(base, "rules-proj");
+  await mkdir(join(proj, ".dsh", "rules"), { recursive: true });
+  await writeFile(join(proj, ".dsh", "rules", "bash-hit.md"), '---\npaths:\n  - "api/*.ts"\n---\nAPI Bash Rule.\n');
+  await writeFile(join(proj, ".dsh", "rules", "pwsh-hit.md"), '---\npaths:\n  - "win/*.ps1"\n---\nPWSH Rule.\n');
+  await writeFile(join(proj, ".dsh", "rules", "patch-hit.md"), '---\npaths:\n  - "patched/*.ts"\n---\nPatch Rule.\n');
+  await writeFile(join(proj, ".dsh", "rules", "patch-fallback.md"), '---\npaths:\n  - "fallback/*.ts"\n---\nFallback Patch Rule.\n');
+  await writeFile(join(proj, ".dsh", "rules", "img-hit.md"), '---\npaths:\n  - "assets/*.png"\n---\nImage Rule.\n');
+  await writeFile(join(proj, ".dsh", "rules", "editor-hit.md"), '---\npaths:\n  - "ed/*.md"\n---\nEditor Rule.\n');
+  await writeFile(join(proj, ".dsh", "rules", "fail-bash.md"), '---\npaths:\n  - "fail/*.ts"\n---\nMUST_NOT_TRIGGER_FAILED_BASH.\n');
+
+  let rulesEnabled = false;
+  const rulesConfig = resolveConfig({
+    root: join(base, "mem-rules"),
+    inject: false,
+    userRuleDirs: [],
+    projectRuleDirs: [".dsh/rules"]
+  });
+  const rulesFeature = createRulesFeature({
+    projectFor: async () => ({
+      key: "k",
+      dirLabel: "/memories",
+      store: {},
+      cwd: proj,
+      projectRoot: proj,
+      ruleRoot: proj,
+      rulesEnabled
+    }),
+    config: rulesConfig
+  });
+
+  const agent = agentWith({ cwd: proj, nextStep: [] });
+  // Trigger all supported tools + failed/timed-out bash commands
+  rulesFeature.toolResult(
+    { name: "bash", agent, arguments: { command: "cat a.ts", workdir: "api" } },
+    { isError: false, value: { exitCode: 0 } }
+  );
+  rulesFeature.toolResult(
+    { name: "bash", agent, arguments: { command: "cat fail/nope.ts" } },
+    { isError: false, value: { exitCode: 1 } }
+  );
+  rulesFeature.toolResult(
+    { name: "bash", agent, arguments: { command: "cat fail/timeout.ts" } },
+    { isError: false, value: { timedOut: true } }
+  );
+  rulesFeature.toolResult(
+    { name: "bash", agent, arguments: { command: "cat fail/aborted.ts" } },
+    { isError: false, value: { aborted: true } }
+  );
+  rulesFeature.toolResult(
+    { name: "bash", agent, arguments: { command: "cat fail/signaled.ts" } },
+    { isError: false, value: { signal: "SIGTERM", exitCode: null } }
+  );
+  rulesFeature.toolResult(
+    { name: "bash", agent, arguments: { command: "cat fail/background.ts" } },
+    { isError: false, value: { kind: "background", cwd: proj } }
+  );
+  rulesFeature.toolResult(
+    { name: "pwsh", agent, arguments: { command: "Get-Content fail/promoted.ts" } },
+    { isError: false, value: { kind: "promoted", cwd: proj } }
+  );
+  rulesFeature.toolResult(
+    { name: "pwsh", agent, arguments: { command: "Get-Content -Path script.ps1" } },
+    { isError: false, value: { exitCode: 0, cwd: join(proj, "win") } }
+  );
+  rulesFeature.toolResult(
+    { name: "apply_patch", agent, arguments: { input: "" } },
+    { isError: false, value: { affectedPaths: [join(proj, "patched", "x.ts")] } }
+  );
+  rulesFeature.toolResult(
+    { name: "apply_patch", agent, arguments: { input: "*** Begin Patch\n*** Update File: fallback/y.ts\n*** End Patch\n" } },
+    { isError: false, value: {} }
+  );
+  rulesFeature.toolResult(
+    { name: "read_image", agent, arguments: { file_path: "assets/logo.png" } },
+    { isError: false }
+  );
+  rulesFeature.toolResult(
+    { name: "str_replace_editor", agent, arguments: { command: "view", path: join(proj, "ed", "doc.md") } },
+    { isError: false }
+  );
+
+  // Disabled for project -> skips rules completely
+  const skippedRules = await rulesFeature.preStep(payload(agent, { step: 2, messages: [] }), enter);
+  assert.equal(skippedRules.messages.length, 0);
+
+  // Enable for project -> all 6 valid tool triggers fire, failed bash does NOT
+  rulesEnabled = true;
+  const loadedRules = await rulesFeature.preStep(payload(agent, { step: 2, messages: [] }), enter);
+  assert.equal(loadedRules.messages.length, 1);
+  const rulesMsg = loadedRules.messages[0];
+  assert.equal(rulesMsg.source.kind, "auto-rules");
+  assert.equal(rulesMsg.source.form, "notice");
+  assert.equal(rulesMsg.source.summary, "Loaded 6 rules");
+  assert.match(rulesMsg.content[0].text, /API Bash Rule/);
+  assert.match(rulesMsg.content[0].text, /PWSH Rule/);
+  assert.match(rulesMsg.content[0].text, /Patch Rule/);
+  assert.match(rulesMsg.content[0].text, /Fallback Patch Rule/);
+  assert.match(rulesMsg.content[0].text, /Image Rule/);
+  assert.match(rulesMsg.content[0].text, /Editor Rule/);
+  assert.doesNotMatch(rulesMsg.content[0].text, /MUST_NOT_TRIGGER_FAILED_BASH/);
 });

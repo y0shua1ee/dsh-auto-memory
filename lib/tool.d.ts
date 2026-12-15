@@ -1,16 +1,51 @@
 import type { DefineToolOptions, InferArgs, InferValue } from "@deepseek-ai/dsh-tools";
 import { MemoryStore } from "./store.js";
 import type { Agent } from "./types.js";
+declare const COMMANDS: readonly ["view", "create", "str_replace", "insert", "delete", "rename"];
+declare const ACTIONS: readonly ["recalled", "listed", "saved", "updated", "deleted", "renamed"];
+/** Maximum character length for a `notice` context summary (matches `@deepseek-ai/dsh-llm`). */
+export declare const CONTEXT_SUMMARY_MAX_CHARS = 120;
+export type MemoryToolCommand = (typeof COMMANDS)[number];
+export type MemoryToolAction = (typeof ACTIONS)[number];
+/** Per-session counters tracking memory reads and mutations. */
+export interface MemorySessionActivity {
+    recalled: number;
+    saved: number;
+    updated: number;
+    deleted: number;
+}
+/** Structured activity event emitted after a successful `memory` tool call. */
+export interface MemoryToolActivityEvent {
+    command: MemoryToolCommand;
+    path: string;
+    newPath?: string;
+    action: MemoryToolAction;
+    sessionSummary?: string;
+    scope?: string;
+}
+/** Compact lossless-JSON metadata projected by `output.presentationMeta`. */
+export type MemoryToolPresentationMeta = {
+    command: MemoryToolCommand;
+    action: MemoryToolAction;
+    path: string;
+    newPath?: string;
+    entryCount?: number;
+    title: string;
+    sessionSummary?: string;
+};
 /** A project resolved for the calling session. */
 export interface MemoryProject {
     store: MemoryStore;
+    scope?: string;
 }
 export type ProjectFor = (agent: Agent, signal?: AbortSignal) => Promise<MemoryProject>;
 export interface MemoryToolConfig {
     projectFor: ProjectFor;
     inject?: boolean;
     memoryRootLabel?: string;
+    onActivity?: (event: MemoryToolActivityEvent) => void;
 }
+export type BuildMemoryToolOptions = MemoryToolConfig;
 declare const MEMORY_PARAMETERS: {
     readonly command: {
         readonly type: "string";
@@ -66,6 +101,16 @@ declare const MEMORY_OUTPUT_SCHEMA: {
         readonly path: {
             readonly type: "string";
         };
+        readonly previousPath: {
+            readonly type: "string";
+        };
+        readonly action: {
+            readonly type: "string";
+            readonly enum: readonly ["recalled", "listed", "saved", "updated", "deleted", "renamed"];
+        };
+        readonly sessionSummary: {
+            readonly type: "string";
+        };
         readonly changed: {
             readonly type: "boolean";
         };
@@ -103,11 +148,23 @@ export type MemoryToolArgs = InferArgs<typeof MEMORY_PARAMETERS>;
 export type MemoryToolResult = InferValue<typeof MEMORY_OUTPUT_SCHEMA>;
 export type MemoryToolOptions = DefineToolOptions<typeof MEMORY_PARAMETERS, typeof MEMORY_OUTPUT_SCHEMA>;
 /**
+ * Bound a one-line context summary to `maxChars` UTF-16 code units, collapsing
+ * line breaks and surrounding whitespace and ellipsizing overflow cleanly
+ * without splitting a UTF-16 surrogate pair.
+ */
+export declare function boundContextSummary(text: string, maxChars?: number): string;
+/**
+ * Format cumulative per-session memory read/write counters into a concise UI
+ * summary (e.g. `"Saved 1 memory"`, `"Recalled 2 memories"`,
+ * `"Saved 1, recalled 2 memories"`). Returns `""` when all counts are zero.
+ */
+export declare function formatMemoryActivitySummary(counts: MemorySessionActivity): string;
+/**
  * Build the `memory` tool definition options.
  *
  * The returned object is passed to `defineTool` by the plugin entry. Keeping it
  * free of `defineTool` imports lets the command semantics be tested without a
  * running harness.
  */
-export declare function buildMemoryToolOptions({ projectFor, inject, memoryRootLabel }: MemoryToolConfig): MemoryToolOptions;
+export declare function buildMemoryToolOptions({ projectFor, inject, memoryRootLabel, onActivity }: MemoryToolConfig): MemoryToolOptions;
 export {};

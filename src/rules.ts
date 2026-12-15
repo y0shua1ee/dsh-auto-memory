@@ -187,9 +187,13 @@ function expandTilde(value: string): string {
 
 function expandPatternTilde(pattern: string): string | undefined {
   if (pattern === "~") return toPosix(homedir());
-  if (pattern.startsWith("~/") || pattern.startsWith("~\\")) {
+  if (pattern.startsWith("~/")) {
     const home = toPosix(homedir()).replace(/\/+$/u, "");
     return `${home}/${pattern.slice(2)}`;
+  }
+  if (pattern.startsWith("~\\")) {
+    const home = toPosix(homedir()).replace(/\/+$/u, "");
+    return `${home}/${toPosix(pattern.slice(2))}`;
   }
   return undefined;
 }
@@ -220,10 +224,25 @@ function findMatchingExclude(
   if (excludes.length === 0) return undefined;
 
   for (const pattern of excludes) {
-    const variants = [pattern];
+    const variants: string[] = [pattern];
+    const addVariant = (candidate: string | undefined): void => {
+      if (candidate !== undefined && !variants.includes(candidate)) {
+        variants.push(candidate);
+      }
+    };
+
+    const looksWindowsPath =
+      process.platform === "win32" ||
+      /^[A-Za-z]:\\/u.test(pattern) ||
+      pattern.startsWith("~\\");
+    if (looksWindowsPath && pattern.includes("\\")) {
+      addVariant(toPosix(pattern));
+    }
+
     const tildeExpanded = expandPatternTilde(pattern);
-    if (tildeExpanded !== undefined && tildeExpanded !== pattern) {
-      variants.push(tildeExpanded);
+    addVariant(tildeExpanded);
+    if (tildeExpanded !== undefined && looksWindowsPath && tildeExpanded.includes("\\")) {
+      addVariant(toPosix(tildeExpanded));
     }
 
     for (const variant of variants) {

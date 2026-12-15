@@ -2,11 +2,20 @@ import { isAbsolute, resolve } from "node:path";
 import { expandHomePath } from "@deepseek-ai/dsh-home-paths";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import type { ContentBlock } from "@deepseek-ai/dsh-llm";
+import type { ResolvedConfig } from "./config.js";
+import { debugLog } from "./debug.js";
 import { enterWithMessage, isSubagent } from "./inject.js";
 import type { ProjectFor } from "./inject.js";
-import type { ResolvedConfig } from "./config.js";
-import { RULE_MESSAGE_KIND, RuleIndex, isBlockedNetworkPath, renderRules } from "./rules.js";
+import {
+  RULE_MESSAGE_KIND,
+  RuleIndex,
+  formatRulesLoadedSummary,
+  isBlockedNetworkPath,
+  renderRules
+} from "./rules.js";
 import type { RenderedRules, Rule } from "./rules.js";
+import { extractApplyPatchPaths, extractReadOnlyShellPaths } from "./shell-paths.js";
+import { boundContextSummary } from "./tool.js";
 import type {
   Agent,
   AutoRulesMessage,
@@ -22,7 +31,7 @@ import type {
   ToolResultEvent
 } from "./types.js";
 
-const FILE_TOOLS = new Set(["read", "write", "edit"]);
+const FILE_PATH_TOOLS = new Set(["read", "write", "edit", "read_image"]);
 const MAX_TOUCHED_PATHS = 500;
 
 interface SurfaceSnapshot {
@@ -66,19 +75,26 @@ function isRulesMessage(message: Message | undefined): message is AutoRulesMessa
   return message?.source?.kind === RULE_MESSAGE_KIND;
 }
 
-/** Read the `file_path` of a read/write/edit call from validated tool arguments. */
-function filePathOf(argumentsValue: unknown): string | undefined {
-  if (typeof argumentsValue !== "object" || argumentsValue === null) return undefined;
-  const value = (argumentsValue as { file_path?: unknown }).file_path;
-  return typeof value === "string" ? value.trim() : undefined;
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
 }
 
-function agentCwdOf(agent: Agent, fallbackCwd?: string): string | undefined {
-  const direct = (agent as { cwd?: unknown }).cwd;
-  if (typeof direct === "string" && direct.trim().length > 0) return direct;
-  if (fallbackCwd !== undefined && fallbackCwd.trim().length > 0) return fallbackCwd;
-  const headerCwd = (agent.session?.header as { cwd?: unknown } | undefined)?.cwd;
-  if (typeof headerCwd === "string" && headerCwd.trim().length > 0) return headerCwd;
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function agentCwdOf(agent: Agent, fallbackCwd?: string, hostCwd?: string): string | undefined {
+  const direct = nonEmptyString((agent as { cwd?: unknown }).cwd);
+  if (direct !== undefined) return direct;
+  const host = nonEmptyString(hostCwd);
+  if (host !== undefined) return host;
+  const fallback = nonEmptyString(fallbackCwd);
+  if (fallback !== undefined) return fallback;
+  const headerCwd = nonEmptyString((agent.session?.header as { cwd?: unknown } | undefined)?.cwd);
+  if (headerCwd !== undefined) return headerCwd;
   return undefined;
 }
 
@@ -214,37 +230,122 @@ export function createRulesFeature({
     projectRuleDirs: config.projectRuleDirs,
     maxRuleBytes: config.maxRuleBytes,
     maxRules: config.maxRules,
-    maxRulesBytes: config.maxRulesBytes
+    maxRulesBytes: config.maxRulesBytes,
+    ruleExcludes: config.ruleExcludes,
+    nestedRules: config.nestedRules,
+    ruleImports: config.ruleImports
   });
   const touched = new WeakMap<object, Set<string>>();
   const lastSurface = new WeakMap<object, SurfaceSnapshot>();
   const sessionCwd = new WeakMap<object, string>();
 
+  const recordTouchedPath = (session: object, rawPath: string, baseCwd?: string): void => {
+    const normalized = normalizeTouchedPath(rawPath, baseCwd);
+    if (normalized === undefined) return;
+    let paths = touched.get(session);
+    if (paths === undefined) {
+      paths = new Set();
+      touched.set(session, paths);
+    }
+    if (!paths.has(normalized)) {
+      while (paths.size >= MAX_TOUCHED_PATHS) {
+        const oldest = paths.values().next().value;
+        if (oldest === undefined) break;
+        paths.delete(oldest);
+      }
+      paths.add(normalized);
+    }
+  };
+
   const toolResult = (exec: ToolExecEvent, result: ToolResultEvent): void => {
     try {
+      if (config.rulesEnabled === false || !config.rules) return;
       if (!result || result.isError) return;
-      if (!exec || !FILE_TOOLS.has(exec.name)) return;
+      if (!exec || typeof exec.name !== "string") return;
       const agent = exec.agent;
       if (agent === undefined || agent === null) return;
       const session = agent.session;
       if (typeof session !== "object" || session === null) return;
       if (!config.injectInSubagents && isSubagent(agent)) return;
-      const raw = filePathOf(exec.arguments);
-      if (raw === undefined || raw.length === 0) return;
-      const normalized = normalizeTouchedPath(raw, agentCwdOf(agent, sessionCwd.get(session)));
-      if (normalized === undefined) return;
-      let paths = touched.get(session);
-      if (paths === undefined) {
-        paths = new Set();
-        touched.set(session, paths);
+
+      const argsObj = asRecord(exec.arguments);
+      const resultObj = asRecord(result);
+      const valueObj = asRecord(resultObj?.value);
+      const metaObj = asRecord(resultObj?.meta);
+      const hostCwd = nonEmptyString(asRecord((exec as { host?: unknown }).host)?.cwd);
+      const baseCwd = agentCwdOf(agent, sessionCwd.get(session), hostCwd);
+
+      if (FILE_PATH_TOOLS.has(exec.name)) {
+        const raw = nonEmptyString(argsObj?.file_path);
+        if (raw !== undefined) recordTouchedPath(session, raw, baseCwd);
+        return;
       }
-      if (!paths.has(normalized)) {
-        while (paths.size >= MAX_TOUCHED_PATHS) {
-          const oldest = paths.values().next().value;
-          if (oldest === undefined) break;
-          paths.delete(oldest);
+
+      if (exec.name === "str_replace_editor") {
+        const raw = nonEmptyString(argsObj?.path);
+        if (raw !== undefined) recordTouchedPath(session, raw, baseCwd);
+        return;
+      }
+
+      if (exec.name === "apply_patch") {
+        let recorded = 0;
+        const affected = valueObj?.affectedPaths;
+        if (Array.isArray(affected)) {
+          for (const entry of affected) {
+            const raw = nonEmptyString(entry);
+            if (raw === undefined) continue;
+            recordTouchedPath(session, raw, baseCwd);
+            recorded += 1;
+          }
         }
-        paths.add(normalized);
+        if (recorded === 0) {
+          const patchInput = typeof argsObj?.input === "string" ? argsObj.input : undefined;
+          if (patchInput !== undefined && baseCwd !== undefined) {
+            for (const extracted of extractApplyPatchPaths(patchInput, baseCwd)) {
+              recordTouchedPath(session, extracted, baseCwd);
+            }
+          }
+        }
+        return;
+      }
+
+      if (exec.name === "bash" || exec.name === "pwsh") {
+        if (
+          valueObj?.timedOut === true ||
+          valueObj?.aborted === true ||
+          (typeof valueObj?.signal === "string" && valueObj.signal.length > 0) ||
+          valueObj?.kind === "background" ||
+          valueObj?.kind === "promoted"
+        ) {
+          return;
+        }
+        const exitCode = valueObj?.exitCode;
+        if (exitCode !== undefined && exitCode !== 0) return;
+        const command = nonEmptyString(argsObj?.command);
+        if (command === undefined) return;
+
+        const valueCwd = nonEmptyString(valueObj?.cwd);
+        const metaCwd = nonEmptyString(metaObj?.cwd);
+        const argWorkdir = nonEmptyString(argsObj?.workdir);
+        let execCwd: string | undefined;
+        if (valueCwd !== undefined) {
+          execCwd = normalizeTouchedPath(valueCwd, baseCwd);
+        } else if (metaCwd !== undefined) {
+          execCwd = normalizeTouchedPath(metaCwd, baseCwd);
+        } else if (argWorkdir !== undefined) {
+          execCwd = normalizeTouchedPath(argWorkdir, baseCwd);
+        } else {
+          execCwd = baseCwd;
+        }
+        if (execCwd === undefined) return;
+
+        const shellPaths = extractReadOnlyShellPaths(command, {
+          shell: exec.name,
+          cwd: execCwd
+        });
+        for (const extracted of shellPaths) {
+          recordTouchedPath(session, extracted, execCwd);
+        }
       }
     } catch (error) {
       logger?.warn?.("auto-memory: could not record touched file path: %o", error);
@@ -257,8 +358,11 @@ export function createRulesFeature({
   ): Promise<PreStepDecision> => {
     const decision = await next();
     if (decision.kind === "reject" || signal?.aborted) return decision;
-    if (!config.rules) return decision;
-    if (!config.injectInSubagents && isSubagent(agent)) return decision;
+    if (config.rulesEnabled === false || !config.rules) return decision;
+    if (!config.injectInSubagents && isSubagent(agent)) {
+      debugLog("rules.skip", { reason: "subagent_skipped" });
+      return decision;
+    }
     try {
       const session = agent?.session;
       const hasSession = typeof session === "object" && session !== null;
@@ -274,12 +378,20 @@ export function createRulesFeature({
       const project = await projectFor(agent, signal);
       if (signal?.aborted) return decision;
       if (hasSession) sessionCwd.set(session, project.cwd);
+      if (project.rulesEnabled === false) {
+        debugLog("rules.skip", {
+          reason: "disabled_for_project",
+          projectRoot: project.projectRoot
+        });
+        return decision;
+      }
 
       const sessionTouches = (hasSession ? touched.get(session) : undefined) ?? new Set<string>();
       const { rules: eligible, warnings } = await index.collect({
         cwd: project.cwd,
         projectRoot: project.ruleRoot,
         touchedPaths: sessionTouches,
+        ruleExcludes: project.ruleExcludes,
         signal
       });
       if (signal?.aborted) return decision;
@@ -294,11 +406,13 @@ export function createRulesFeature({
       );
       if (rendered === undefined) return decision;
 
+      const summary = boundContextSummary(formatRulesLoadedSummary(rendered.rules));
       const message = createUserMessage({
         content: [{ type: "text", text: rendered.text }] satisfies ContentBlock[],
         source: {
           kind: RULE_MESSAGE_KIND,
-          form: "instructions",
+          form: "notice",
+          summary,
           digest: rendered.digest,
           rules: rendered.rules.map((rule) => ({
             key: rule.key,
@@ -307,6 +421,12 @@ export function createRulesFeature({
             digest: rule.digest
           }))
         } satisfies AutoRulesSource
+      });
+      debugLog("rules.inject", {
+        count: rendered.rules.length,
+        bytes: Buffer.byteLength(rendered.text, "utf8"),
+        warningsCount: warnings.length,
+        digest: rendered.digest
       });
       return enterWithMessage(agent, messages, decision, message, isRulesMessage, step);
     } catch (error) {

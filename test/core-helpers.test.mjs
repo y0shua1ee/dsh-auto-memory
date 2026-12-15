@@ -20,13 +20,15 @@ import {
   extractReadOnlyShellPaths
 } from "../lib/shell-paths.js";
 
+const FILE_SYMLINK_TYPE = process.platform === "win32" ? "file" : undefined;
+
 async function canCreateFileSymlink(dir) {
   if (process.platform !== "win32") return true;
   const target = join(dir, ".symlink-probe-target");
   const link = join(dir, ".symlink-probe-link");
   await writeFile(target, "probe\n");
   try {
-    await symlink(target, link);
+    await symlink(target, link, FILE_SYMLINK_TYPE);
     return true;
   } catch (error) {
     if (error && (error.code === "EPERM" || error.code === "EACCES")) {
@@ -191,6 +193,13 @@ test("markdown: stripHtmlComments removes single-line, multi-line, and inline co
     stripHtmlComments("# Title\n\n<!-- trailing -->"),
     "# Title"
   );
+
+  // HTML5 abruptly-closed short comments (`<!-->` and `<!--->`) must not swallow following text.
+  assert.equal(stripHtmlComments("<!-->\n# Keep\n"), "# Keep\n");
+  assert.equal(stripHtmlComments("<!--->\n# Keep\n"), "# Keep\n");
+  assert.equal(stripHtmlComments("<!--> hello <!-- real -->\n"), " hello\n");
+  assert.equal(stripHtmlComments("<!---> hello <!-- real -->\n"), " hello\n");
+  assert.equal(stripHtmlComments("A <!--> B <!---> C\n"), "A  B  C\n");
 });
 
 test("markdown: stripHtmlComments preserves CRLF without leaking stray CR", () => {
@@ -438,8 +447,8 @@ test("project-settings: loadProjectSettings enforces shared vs local memoryDir b
   const relMem = await loadProjectSettings(repo, { homeDir: fakeHome });
   assert.equal(relMem.settings.memoryDir, resolve(repo, ".dsh/local-mem"));
 
-  // Unsafe memoryDir values in local (home, fs root, network path) are rejected with warning.
-  for (const unsafeDir of ["~", "/", "/net/evil/share", "\\\\server\\share\\mem", "bad\0path", ""]) {
+  // Unsafe memoryDir values in local (home, fs root, bare/drive-relative Windows drives, network path) are rejected with warning.
+  for (const unsafeDir of ["~", "/", "C:", "C:rel", "/net/evil/share", "\\\\server\\share\\mem", "bad\0path", ""]) {
     await writeFile(
       join(dshDir, "auto-memory.local.json"),
       JSON.stringify({ memoryDir: unsafeDir })
@@ -517,7 +526,7 @@ test("project-settings: malformed JSON, non-object roots, invalid fields, BOM, a
     const fileSymRepo = join(base, "file-sym-repo");
     await mkdir(join(fileSymRepo, ".dsh"), { recursive: true });
     await writeFile(join(outside, "secret.json"), JSON.stringify({ projectKey: "escaped-file" }));
-    await symlink(join(outside, "secret.json"), join(fileSymRepo, ".dsh", "auto-memory.json"));
+    await symlink(join(outside, "secret.json"), join(fileSymRepo, ".dsh", "auto-memory.json"), FILE_SYMLINK_TYPE);
     const escapedFileRes = await loadProjectSettings(fileSymRepo);
     assert.equal(escapedFileRes.settings.projectKey, undefined);
     assert.ok(escapedFileRes.warnings.some((w) => w.includes("symlink_escapes_project_root")));
@@ -530,7 +539,8 @@ test("project-settings: malformed JSON, non-object roots, invalid fields, BOM, a
     await rm(join(fileSymRepo, ".dsh", "auto-memory.json"), { force: true });
     await symlink(
       join(fileSymRepo, "shared-settings.json"),
-      join(fileSymRepo, ".dsh", "auto-memory.json")
+      join(fileSymRepo, ".dsh", "auto-memory.json"),
+      FILE_SYMLINK_TYPE
     );
     const insideRes = await loadProjectSettings(fileSymRepo);
     assert.equal(insideRes.settings.projectKey, "inside-symlink-key");

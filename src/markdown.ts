@@ -220,8 +220,20 @@ export function stripHtmlComments(markdown: string): string {
 
     // HTML comment outside fences and inline code spans.
     if (ch === "<" && normalized.startsWith("<!--", index)) {
-      const closeIdx = normalized.indexOf("-->", index + 4);
-      if (closeIdx === -1) {
+      let closeEnd = -1;
+      if (normalized[index + 4] === ">") {
+        // HTML5 abruptly-closed empty comment: `<!-->`
+        closeEnd = index + 5;
+      } else if (normalized.startsWith("->", index + 4)) {
+        // HTML5 abruptly-closed empty comment: `<!--->`
+        closeEnd = index + 6;
+      } else {
+        const closeIdx = normalized.indexOf("-->", index + 4);
+        if (closeIdx !== -1) {
+          closeEnd = closeIdx + 3;
+        }
+      }
+      if (closeEnd === -1) {
         // Unclosed comment: keep verbatim so broken syntax never drops the rest of the doc.
         cur.text += "<!--";
         cur.hadNonWsOutsideComment = true;
@@ -232,7 +244,7 @@ export function stripHtmlComments(markdown: string): string {
       anyRemoved = true;
       cur.hadComment = true;
       cur.trailingCommentAtEol = true;
-      index = closeIdx + 3;
+      index = closeEnd;
       continue;
     }
 

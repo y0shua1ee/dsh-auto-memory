@@ -19,7 +19,11 @@ export interface ParsedRule {
      */
     paths?: string[];
     body: string;
+    /** Short diagnostic reason when malformed frontmatter degraded to unconditional loading. */
+    parseError?: string;
 }
+/** Alias for `ParsedRule` kept for frontmatter consumers. */
+export type ParsedRuleFrontmatter = ParsedRule;
 /**
  * Read the rule body and its optional path patterns.
  */
