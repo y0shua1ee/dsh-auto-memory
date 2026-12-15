@@ -26,7 +26,12 @@ export interface ParsedRule {
    */
   paths?: string[];
   body: string;
+  /** Short diagnostic reason when malformed frontmatter degraded to unconditional loading. */
+  parseError?: string;
 }
+
+/** Alias for `ParsedRule` kept for frontmatter consumers. */
+export type ParsedRuleFrontmatter = ParsedRule;
 
 function leadingSpaces(line: string): number {
   let count = 0;
@@ -432,7 +437,11 @@ function validateOtherValue(
   return { ok: true };
 }
 
-function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
+type ParseFrontmatterResult =
+  | { ok: true; paths: string[] | undefined }
+  | { ok: false; error: string };
+
+function parseFrontmatterPaths(frontmatter: string[]): ParseFrontmatterResult {
   let blockScalarIndent: number | null = null;
   let openFlow: { brackets: number; braces: number } | null = null;
   let prevKeyIndent: number | null = null;
@@ -451,15 +460,21 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
       blockScalarIndent = null;
     }
 
-    if (hasTabIndent(line)) return undefined;
+    if (hasTabIndent(line)) {
+      return { ok: false, error: "tab indentation in frontmatter" };
+    }
     const indent = leadingSpaces(line);
     const trimmed = line.slice(indent);
     if (trimmed.startsWith("#")) continue;
 
     if (openFlow !== null) {
       const stripped = stripInlineComment(trimmed);
-      if (stripped === undefined) return undefined;
-      if (!updateFlowDepth(stripped, openFlow)) return undefined;
+      if (stripped === undefined) {
+        return { ok: false, error: "unclosed quoted string in flow collection" };
+      }
+      if (!updateFlowDepth(stripped, openFlow)) {
+        return { ok: false, error: "malformed flow collection" };
+      }
       if (openFlow.brackets === 0 && openFlow.braces === 0) openFlow = null;
       continue;
     }
@@ -469,14 +484,20 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
       prevKeyIndent = 0;
       const rawRemainder = pathsHeader[1] ?? "";
       const stripped = stripInlineComment(rawRemainder);
-      if (stripped === undefined) return undefined;
+      if (stripped === undefined) {
+        return { ok: false, error: "unclosed quoted string in paths" };
+      }
       const value = stripped.trim();
 
       if (value.startsWith("[")) {
         const collected = collectFlowArray(value, frontmatter, index);
-        if (collected === undefined) return undefined;
+        if (collected === undefined) {
+          return { ok: false, error: "unclosed or malformed inline paths array" };
+        }
         const parsed = parseFlowArray(collected.text);
-        if (parsed === undefined) return undefined;
+        if (parsed === undefined) {
+          return { ok: false, error: "malformed inline paths array" };
+        }
         index = collected.endLine;
         parsedPaths = parsed;
         foundPaths = true;
@@ -485,7 +506,9 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
 
       if (value.length > 0) {
         const parsed = parseCommaList(value);
-        if (!parsed.ok) return undefined;
+        if (!parsed.ok) {
+          return { ok: false, error: "malformed paths value" };
+        }
         parsedPaths = parsed.paths;
         foundPaths = true;
         continue;
@@ -497,18 +520,26 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
       for (let cursor = index + 1; cursor < frontmatter.length; cursor += 1) {
         const subLine = frontmatter[cursor];
         if (subLine.trim().length === 0) continue;
-        if (hasTabIndent(subLine)) return undefined;
+        if (hasTabIndent(subLine)) {
+          return { ok: false, error: "tab indentation under paths" };
+        }
         const subIndent = leadingSpaces(subLine);
         const subTrimmed = subLine.slice(subIndent);
         if (subTrimmed.startsWith("#")) continue;
 
         if (items.length === 0 && subTrimmed.startsWith("[")) {
           const subStripped = stripInlineComment(subTrimmed);
-          if (subStripped === undefined) return undefined;
+          if (subStripped === undefined) {
+            return { ok: false, error: "unclosed quoted string in paths array" };
+          }
           const collected = collectFlowArray(subStripped.trim(), frontmatter, cursor);
-          if (collected === undefined) return undefined;
+          if (collected === undefined) {
+            return { ok: false, error: "unclosed or malformed inline paths array" };
+          }
           const parsed = parseFlowArray(collected.text);
-          if (parsed === undefined) return undefined;
+          if (parsed === undefined) {
+            return { ok: false, error: "malformed inline paths array" };
+          }
           index = collected.endLine;
           parsedPaths = parsed;
           foundPaths = true;
@@ -519,7 +550,9 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
         const listMatch = LIST_ITEM.exec(subTrimmed);
         if (listMatch !== null) {
           const scalar = parseSingleScalar(listMatch[1] ?? "");
-          if (!scalar.ok) return undefined;
+          if (!scalar.ok) {
+            return { ok: false, error: "malformed paths list item" };
+          }
           if (scalar.value.length > 0) items.push(scalar.value);
           index = cursor;
           continue;
@@ -527,7 +560,7 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
 
         if (subIndent === 0) break;
         // Indented non-list content directly under `paths:` is not a valid paths list.
-        return undefined;
+        return { ok: false, error: "invalid indented content under paths" };
       }
 
       if (!handledFlow) {
@@ -540,7 +573,9 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
     const listMatch = LIST_ITEM.exec(trimmed);
     if (listMatch !== null) {
       const checked = validateOtherValue(listMatch[1] ?? "", indent);
-      if (!checked.ok) return undefined;
+      if (!checked.ok) {
+        return { ok: false, error: "malformed frontmatter list item" };
+      }
       if (checked.blockScalarIndent !== undefined) blockScalarIndent = checked.blockScalarIndent;
       if (checked.openFlow !== undefined) openFlow = checked.openFlow;
       continue;
@@ -550,7 +585,9 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
     if (mappingMatch !== null) {
       prevKeyIndent = indent;
       const checked = validateOtherValue(mappingMatch[1] ?? "", indent);
-      if (!checked.ok) return undefined;
+      if (!checked.ok) {
+        return { ok: false, error: "malformed frontmatter value" };
+      }
       if (checked.blockScalarIndent !== undefined) blockScalarIndent = checked.blockScalarIndent;
       if (checked.openFlow !== undefined) openFlow = checked.openFlow;
       continue;
@@ -559,13 +596,17 @@ function parseFrontmatterPaths(frontmatter: string[]): string[] | undefined {
     // Indented continuation of a plain multiline scalar is allowed; a bare
     // non-mapping line at column 0 (or not indented under a key) is malformed.
     if (indent === 0 || prevKeyIndent === null || indent <= prevKeyIndent) {
-      return undefined;
+      return { ok: false, error: "invalid YAML mapping line" };
     }
-    if (stripInlineComment(trimmed) === undefined) return undefined;
+    if (stripInlineComment(trimmed) === undefined) {
+      return { ok: false, error: "unclosed quoted string in frontmatter" };
+    }
   }
 
-  if (openFlow !== null) return undefined;
-  return foundPaths ? parsedPaths : undefined;
+  if (openFlow !== null) {
+    return { ok: false, error: "unclosed flow collection in frontmatter" };
+  }
+  return { ok: true, paths: foundPaths ? parsedPaths : undefined };
 }
 
 /**
@@ -583,10 +624,13 @@ export function parseRule(content: string): ParsedRule {
       break;
     }
   }
-  if (end === -1) return { body: source };
+  if (end === -1) return { body: source, parseError: "unclosed frontmatter delimiter" };
 
   const frontmatter = lines.slice(1, end);
   const body = lines.slice(end + 1).join("\n").replace(/^\n+/u, "");
-  const paths = parseFrontmatterPaths(frontmatter);
-  return paths === undefined ? { body } : { paths, body };
+  const result = parseFrontmatterPaths(frontmatter);
+  if (!result.ok) {
+    return { body, parseError: result.error };
+  }
+  return result.paths === undefined ? { body } : { paths: result.paths, body };
 }
