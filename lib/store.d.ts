@@ -156,7 +156,7 @@ export declare class MemoryStore {
      * Insert text at a zero-based line index. Like `strReplace`, it refreshes a
      * topic file's index line that still matches the old frontmatter.
      */
-    insert(relativePath: string, line: number, text: string): Promise<InsertResult>;
+    insert(relativePath: string, line: number | undefined, text: string): Promise<InsertResult>;
     /**
      * Delete one file. Deleting a topic file also removes index lines that link it.
      */

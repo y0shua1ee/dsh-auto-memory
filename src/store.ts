@@ -780,9 +780,9 @@ export class MemoryStore {
    * Insert text at a zero-based line index. Like `strReplace`, it refreshes a
    * topic file's index line that still matches the old frontmatter.
    */
-  async insert(relativePath: string, line: number, text: string): Promise<InsertResult> {
+  async insert(relativePath: string, line: number | undefined, text: string): Promise<InsertResult> {
     this.#assertFile(relativePath);
-    if (!Number.isSafeInteger(line) || line < 0) {
+    if (line === undefined || !Number.isSafeInteger(line) || line < 0) {
       throw new MemoryError("insert_line must be a non-negative integer", "MEMORY_INVALID_ARGUMENT");
     }
     if (typeof text !== "string" || text.length === 0) {

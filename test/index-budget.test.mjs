@@ -152,3 +152,23 @@ test("the 200-line limit reports before a new entry silently falls out of the in
   assert.match(content, new RegExp(`line-${lastIndex + 1}\\.md`));
   assert.ok(content.split("\n").length > 200);
 });
+
+test("memory tool leaves insert_line validation to the store", async () => {
+  const { store } = await fixture();
+  const tool = buildMemoryToolOptions({ projectFor: async () => ({ store }) });
+  const exec = { agent: { session: {}, inbox: {} } };
+  await tool.execute({ command: "create", path: "/memories/notes.md", file_text: "a\nb\n" }, exec);
+  for (const insert_line of [undefined, -1, 1.5, Number.NaN]) {
+    await assert.rejects(
+      tool.execute({ command: "insert", path: "/memories/notes.md", insert_line, insert_text: "x" }, exec),
+      (error) => error.code === "MEMORY_INVALID_ARGUMENT" && /insert_line/.test(error.message),
+      `insert_line=${insert_line}`
+    );
+  }
+  const inserted = await tool.execute(
+    { command: "insert", path: "/memories/notes.md", insert_line: 1, insert_text: "x" },
+    exec
+  );
+  assert.match(inserted.output, /Inserted text at line 1/);
+});
+
