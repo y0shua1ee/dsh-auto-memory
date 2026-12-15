@@ -6,6 +6,13 @@ import { dirname, join, posix, resolve, win32 } from "node:path";
 
 const MAX_PROJECT_KEY_BODY = 251;
 const PROJECT_KEY_HASH_LENGTH = 8;
+const MAX_SUBAGENT_SCOPE_LENGTH = 64;
+const SUBAGENT_SCOPE_HASH_LENGTH = 8;
+const EPHEMERAL_SUBAGENT_NAME = /^agent-\d+$/iu;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const WINDOWS_RESERVED_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/iu;
+const CANONICAL_MULTI_SEGMENT_SCOPE =
+  /^[a-z0-9]+(?:-[a-z0-9]+)*(?:--[a-z0-9]+(?:-[a-z0-9]+)*)+$/u;
 
 function normalizeDriveLetter(target: string): string {
   return target.replace(/^([a-z]):/u, (_, drive: string) => `${drive.toUpperCase()}:`);
@@ -271,4 +278,171 @@ export function displayPath(path: string): string {
  */
 export function memoryDirectory(memoryRoot: string, key: string): string {
   return join(memoryRoot, key);
+}
+
+function validateAndNormalizeSubagentSegment(segment: string): string | undefined {
+  const trimmed = segment.trim();
+  if (trimmed.length === 0 || trimmed === "." || trimmed === "..") {
+    return undefined;
+  }
+  const baseBeforeDot = trimmed.split(".")[0].trimEnd();
+  if (WINDOWS_RESERVED_NAME.test(baseBeforeDot)) {
+    return undefined;
+  }
+  if (UUID_PATTERN.test(trimmed)) {
+    return undefined;
+  }
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+  if (normalized.length === 0) {
+    return undefined;
+  }
+  if (
+    EPHEMERAL_SUBAGENT_NAME.test(normalized) ||
+    UUID_PATTERN.test(normalized) ||
+    WINDOWS_RESERVED_NAME.test(normalized)
+  ) {
+    return undefined;
+  }
+  return normalized;
+}
+
+/**
+ * Normalize a subagent name, slash-separated subagent path, or preset ID into
+ * one safe lowercase kebab-case filesystem directory segment (`[a-z0-9-]`).
+ *
+ * Slash-separated paths (such as `"planner/reviewer"`) join sanitized segments
+ * with `"--"` (`"planner--reviewer"`). Returns `undefined` for empty inputs,
+ * NUL bytes, the root `"lead"` sentinel, ephemeral numbered names
+ * (`agent-1`, ...), UUIDs, path-traversal segments (`.` / `..`), or Windows
+ * reserved device names. Slugs over 64 characters are truncated with a
+ * deterministic 8-hex SHA-256 suffix so total length stays `<= 64`.
+ */
+export function sanitizeSubagentScope(raw: string): string | undefined {
+  if (typeof raw !== "string" || raw.includes("\0")) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (trimmed.toLowerCase() === "lead" || UUID_PATTERN.test(trimmed)) {
+    return undefined;
+  }
+
+  const rawSegments = trimmed.split(/[/\\]/u);
+  const normalizedSegments: string[] = [];
+  if (rawSegments.length === 1 && CANONICAL_MULTI_SEGMENT_SCOPE.test(trimmed)) {
+    // Preserve already-sanitized `--`-joined scopes so sanitization is idempotent.
+    for (const part of trimmed.split("--")) {
+      const normalized = validateAndNormalizeSubagentSegment(part);
+      if (normalized === undefined) return undefined;
+      normalizedSegments.push(normalized);
+    }
+  } else {
+    for (const segment of rawSegments) {
+      const normalized = validateAndNormalizeSubagentSegment(segment);
+      if (normalized === undefined) return undefined;
+      normalizedSegments.push(normalized);
+    }
+  }
+
+  const joined = normalizedSegments.join("--");
+  if (joined.length === 0 || joined === "lead" || WINDOWS_RESERVED_NAME.test(joined)) {
+    return undefined;
+  }
+  if (joined.length <= MAX_SUBAGENT_SCOPE_LENGTH) {
+    return joined;
+  }
+
+  const digest = createHash("sha256")
+    .update(joined)
+    .digest("hex")
+    .slice(0, SUBAGENT_SCOPE_HASH_LENGTH);
+  const prefixBudget = MAX_SUBAGENT_SCOPE_LENGTH - SUBAGENT_SCOPE_HASH_LENGTH - 1;
+  const prefix = joined.slice(0, prefixBudget).replace(/-+$/u, "");
+  return `${prefix}-${digest}`;
+}
+
+/**
+ * Compute the isolated memory directory for a single subagent scope beneath
+ * `baseMemoryDir` (`<baseMemoryDir>/agents/<safeScope>`).
+ *
+ * Throws `TypeError` when `baseMemoryDir` is empty/contains NUL or when
+ * `scope` is rejected by `sanitizeSubagentScope`.
+ */
+export function subagentMemoryDir(baseMemoryDir: string, scope: string): string {
+  if (
+    typeof baseMemoryDir !== "string" ||
+    baseMemoryDir.trim().length === 0 ||
+    baseMemoryDir.includes("\0")
+  ) {
+    throw new TypeError("auto-memory: baseMemoryDir must be a non-empty NUL-free path");
+  }
+  const safeScope = sanitizeSubagentScope(scope);
+  if (safeScope === undefined) {
+    throw new TypeError(`auto-memory: invalid subagent memory scope ${JSON.stringify(scope)}`);
+  }
+  return join(baseMemoryDir, "agents", safeScope);
+}
+
+export interface ResolveProjectMemoryDirOptions {
+  memoryRoot: string;
+  projectRoot: string;
+  projectKeyOverride?: string;
+  customMemoryDir?: string;
+}
+
+export interface ResolvedProjectMemoryDir {
+  dir: string;
+  key: string;
+}
+
+/**
+ * Resolve the effective project memory directory and project key.
+ *
+ * Precedence:
+ * 1. Non-empty `customMemoryDir` -> `dir = resolve(customMemoryDir)` and
+ *    `key = projectKeyOverride || projectKey(projectRoot)`.
+ * 2. Non-empty `projectKeyOverride` -> `dir = join(memoryRoot, projectKeyOverride)`
+ *    and `key = projectKeyOverride`.
+ * 3. Default -> `key = projectKey(projectRoot)` and `dir = join(memoryRoot, key)`.
+ */
+export function resolveProjectMemoryDir(
+  options: ResolveProjectMemoryDirOptions
+): ResolvedProjectMemoryDir {
+  const rawCustom = options.customMemoryDir;
+  if (typeof rawCustom === "string" && rawCustom.includes("\0")) {
+    throw new TypeError("auto-memory: customMemoryDir cannot contain NUL bytes");
+  }
+  const customDir = typeof rawCustom === "string" ? rawCustom.trim() : "";
+
+  const rawOverride = options.projectKeyOverride;
+  if (typeof rawOverride === "string" && rawOverride.includes("\0")) {
+    throw new TypeError("auto-memory: projectKeyOverride cannot contain NUL bytes");
+  }
+  const keyOverride = typeof rawOverride === "string" ? rawOverride.trim() : "";
+  if (
+    keyOverride.length > 0 &&
+    (keyOverride === "." ||
+      keyOverride === ".." ||
+      keyOverride.includes("/") ||
+      keyOverride.includes("\\"))
+  ) {
+    throw new TypeError(
+      `auto-memory: invalid projectKeyOverride ${JSON.stringify(rawOverride)}`
+    );
+  }
+
+  if (customDir.length > 0) {
+    const key = keyOverride.length > 0 ? keyOverride : projectKey(options.projectRoot);
+    return { dir: resolve(customDir), key };
+  }
+  if (keyOverride.length > 0) {
+    return { dir: join(options.memoryRoot, keyOverride), key: keyOverride };
+  }
+  const key = projectKey(options.projectRoot);
+  return { dir: join(options.memoryRoot, key), key };
 }
