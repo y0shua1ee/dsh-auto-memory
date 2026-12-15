@@ -1,6 +1,6 @@
 {
   "name": "@y0shua1ee/dsh-auto-memory",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Persistent project memory and path-scoped rules for DeepSeek Harness.",
   "type": "module",
   "main": "lib/index.js",
